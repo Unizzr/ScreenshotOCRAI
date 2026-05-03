@@ -1,7 +1,7 @@
 import logging
 from typing import Optional, List, Dict, Any, Tuple
 from abc import ABC, abstractmethod
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter
 import pytesseract
 from config import Config
 from exceptions import (
@@ -16,145 +16,34 @@ logger = logging.getLogger(__name__)
 
 class ImagePreprocessor:
     @staticmethod
-    def preprocess(image: Image.Image) -> Image.Image:
+    def preprocess_for_ocr(image: Image.Image) -> Image.Image:
         try:
             processed = image.copy()
             
             if processed.mode != 'RGB':
                 processed = processed.convert('RGB')
+            
+            width, height = processed.size
+            target_height = 600
+            
+            if height < target_height:
+                scale = target_height / height
+                new_width = int(width * scale)
+                new_height = target_height
+                logger.info(f"Upscaling image from {width}x{height} to {new_width}x{new_height}")
+                processed = processed.resize((new_width, new_height), Image.Resampling.LANCZOS)
+            
+            enhancer = ImageEnhance.Contrast(processed)
+            processed = enhancer.enhance(1.5)
+            
+            enhancer = ImageEnhance.Sharpness(processed)
+            processed = enhancer.enhance(2.0)
             
             return processed
             
         except Exception as e:
             logger.warning(f"Image preprocessing failed: {e}")
             return image
-    
-    @staticmethod
-    def enhance_for_ocr(image: Image.Image) -> Image.Image:
-        try:
-            processed = image.copy()
-            
-            if processed.mode != 'RGB':
-                processed = processed.convert('RGB')
-            
-            processed = ImagePreprocessor._enhance_contrast(processed, 1.8)
-            processed = ImagePreprocessor._enhance_sharpness(processed, 2.5)
-            processed = ImagePreprocessor._denoise(processed)
-            processed = ImagePreprocessor._resize_optimally(processed)
-            
-            return processed
-            
-        except Exception as e:
-            logger.warning(f"OCR enhancement failed: {e}")
-            return image
-    
-    @staticmethod
-    def _enhance_contrast(image: Image.Image, factor: float = 1.5) -> Image.Image:
-        try:
-            enhancer = ImageEnhance.Contrast(image)
-            return enhancer.enhance(factor)
-        except Exception as e:
-            logger.warning(f"Contrast enhancement failed: {e}")
-            return image
-    
-    @staticmethod
-    def _enhance_sharpness(image: Image.Image, factor: float = 2.0) -> Image.Image:
-        try:
-            enhancer = ImageEnhance.Sharpness(image)
-            return enhancer.enhance(factor)
-        except Exception as e:
-            logger.warning(f"Sharpness enhancement failed: {e}")
-            return image
-    
-    @staticmethod
-    def _enhance_brightness(image: Image.Image, factor: float = 1.2) -> Image.Image:
-        try:
-            enhancer = ImageEnhance.Brightness(image)
-            return enhancer.enhance(factor)
-        except Exception as e:
-            logger.warning(f"Brightness enhancement failed: {e}")
-            return image
-    
-    @staticmethod
-    def _denoise(image: Image.Image) -> Image.Image:
-        try:
-            return image.filter(ImageFilter.MedianFilter(size=1))
-        except Exception as e:
-            logger.warning(f"Denoising failed: {e}")
-            return image
-    
-    @staticmethod
-    def _to_grayscale(image: Image.Image) -> Image.Image:
-        try:
-            return image.convert('L')
-        except Exception as e:
-            logger.warning(f"Grayscale conversion failed: {e}")
-            return image
-    
-    @staticmethod
-    def _resize_optimally(image: Image.Image) -> Image.Image:
-        try:
-            width, height = image.size
-            
-            min_target = 600
-            max_target = 3000
-            
-            if width < min_target or height < min_target:
-                scale = max(min_target / width, min_target / height)
-                new_width = int(width * scale)
-                new_height = int(height * scale)
-                logger.info(f"Upscaling image from {width}x{height} to {new_width}x{new_height}")
-                return image.resize((new_width, new_height), Image.Resampling.LANCZOS)
-            elif width > max_target or height > max_target:
-                scale = min(max_target / width, max_target / height)
-                new_width = int(width * scale)
-                new_height = int(height * scale)
-                logger.info(f"Downscaling image from {width}x{height} to {new_width}x{new_height}")
-                return image.resize((new_width, new_height), Image.Resampling.LANCZOS)
-            
-            return image
-        except Exception as e:
-            logger.warning(f"Optimal resize failed: {e}")
-            return image
-    
-    @staticmethod
-    def _adaptive_threshold(image: Image.Image) -> Image.Image:
-        try:
-            if image.mode != 'L':
-                gray = image.convert('L')
-            else:
-                gray = image.copy()
-            
-            return ImageOps.autocontrast(gray)
-        except Exception as e:
-            logger.warning(f"Adaptive threshold failed: {e}")
-            return image
-    
-    @staticmethod
-    def preprocess_with_variants(
-        image: Image.Image
-    ) -> List[Tuple[str, Image.Image]]:
-        variants = []
-        
-        variants.append(("original", image.copy()))
-        
-        enhanced = ImagePreprocessor._enhance_contrast(image, 1.5)
-        enhanced = ImagePreprocessor._enhance_sharpness(enhanced, 2.0)
-        variants.append(("enhanced", enhanced))
-        
-        high_contrast = ImagePreprocessor._enhance_contrast(image, 2.5)
-        variants.append(("high_contrast", high_contrast))
-        
-        if image.mode != 'L':
-            gray = image.convert('L')
-        else:
-            gray = image.copy()
-        variants.append(("grayscale", gray))
-        
-        autocontrast = ImageOps.autocontrast(gray if image.mode != 'L' else image)
-        variants.append(("autocontrast", autocontrast))
-        
-        return variants
 
 
 class OCREngine(ABC):
@@ -168,10 +57,10 @@ class OCREngine(ABC):
 
 
 class TesseractEngine(OCREngine):
-    def __init__(self, preprocess: bool = True):
-        self.preprocess = preprocess
+    def __init__(self):
         self._tesseract_cmd = Config.get_tesseract_cmd()
         self._languages = self._get_available_languages()
+        self._language_string = self._get_language_string()
         
     def _get_available_languages(self) -> List[str]:
         try:
@@ -183,11 +72,31 @@ class TesseractEngine(OCREngine):
             logger.warning(f"Could not get Tesseract languages: {e}")
             return []
             
+    def _get_language_string(self) -> str:
+        if 'chi_sim' in self._languages:
+            if 'eng' in self._languages:
+                return 'chi_sim+eng'
+            return 'chi_sim'
+        elif 'chi_tra' in self._languages:
+            if 'eng' in self._languages:
+                return 'chi_tra+eng'
+            return 'chi_tra'
+        elif 'eng' in self._languages:
+            return 'eng'
+        else:
+            if self._languages:
+                logger.warning(f"Using first available language: {self._languages[0]}")
+                return self._languages[0]
+            logger.warning("No languages found, using default 'eng'")
+            return 'eng'
+        
     def _check_tesseract_available(self) -> None:
         try:
             pytesseract.pytesseract.tesseract_cmd = self._tesseract_cmd
             version = pytesseract.get_tesseract_version()
             logger.info(f"Tesseract version: {version}")
+            logger.info(f"Tesseract path: {self._tesseract_cmd}")
+            logger.info(f"Using language: {self._language_string}")
         except pytesseract.TesseractNotFoundError as e:
             logger.error(f"Tesseract not found at: {self._tesseract_cmd}")
             raise TesseractNotFoundError(
@@ -204,91 +113,64 @@ class TesseractEngine(OCREngine):
                 f"请确保已正确安装 Tesseract OCR。"
             ) from e
             
-    def _get_language_string(self) -> str:
-        preferred_order = ['chi_sim', 'chi_tra', 'eng']
-        available = []
-        
-        for lang in preferred_order:
-            if lang in self._languages:
-                available.append(lang)
-                
-        if not available:
-            if self._languages:
-                logger.warning(f"Using first available language: {self._languages[0]}")
-                return self._languages[0]
-            else:
-                logger.warning("No languages found, using default 'eng'")
-                return 'eng'
-                
-        lang_str = '+'.join(available)
-        logger.info(f"Using languages: {lang_str}")
-        return lang_str
-        
     def _get_tesseract_config(self, for_data: bool = False) -> str:
-        config_parts = []
-        
-        config_parts.append('--psm 6')
-        
-        config_parts.append('--oem 3')
-        
-        config_parts.append('-c preserve_interword_spaces=1')
+        config_parts = [
+            '--psm 6',
+            '--oem 3',
+            '-c preserve_interword_spaces=1',
+            '-c page_separator=""',
+        ]
         
         config_str = ' '.join(config_parts)
         logger.debug(f"Tesseract config: {config_str}")
         
         return config_str
-        
-    def _preprocess_image(self, image: Image.Image) -> Image.Image:
-        if not self.preprocess:
-            return image
-            
-        try:
-            processed = ImagePreprocessor.preprocess(image)
-            processed = ImagePreprocessor.enhance_for_ocr(processed)
-            return processed
-        except Exception as e:
-            logger.warning(f"Image preprocessing error: {e}")
-            return image
     
-    def _try_recognize_with_variants(
+    def _try_different_psm_modes(
         self, 
         image: Image.Image, 
-        lang: str, 
-        config: str
+        lang: str
     ) -> Tuple[str, float]:
-        variants = ImagePreprocessor.preprocess_with_variants(image)
+        psm_modes = [
+            (6, "假设单一均匀块"),
+            (11, "稀疏文本"),
+            (3, "全自动分页"),
+            (7, "把图像视为单行文本"),
+        ]
         
         best_text = ""
         best_score = 0.0
-        best_variant = ""
+        best_psm = 6
         
-        for variant_name, variant_image in variants:
+        for psm, description in psm_modes:
             try:
+                config = f'--psm {psm} --oem 3 -c preserve_interword_spaces=1 -c page_separator=""'
+                
                 text = pytesseract.image_to_string(
-                    variant_image,
+                    image,
                     lang=lang,
                     config=config
                 ).strip()
                 
-                score = self._score_recognition_result(text)
+                score = self._score_text(text)
                 
-                logger.debug(f"Variant '{variant_name}': score={score:.2f}, text_len={len(text)}")
+                logger.debug(f"PSM {psm} ({description}): score={score:.2f}, len={len(text)}")
                 
                 if score > best_score:
                     best_score = score
                     best_text = text
-                    best_variant = variant_name
+                    best_psm = psm
                     
             except Exception as e:
-                logger.warning(f"Variant '{variant_name}' recognition failed: {e}")
+                logger.warning(f"PSM {psm} failed: {e}")
                 continue
         
         if best_text:
-            logger.info(f"Best recognition from variant: '{best_variant}' with score {best_score:.2f}")
+            logger.info(f"Best PSM mode: {best_psm} with score {best_score:.2f}")
         
         return best_text, best_score
     
-    def _score_recognition_result(self, text: str) -> float:
+    def _score_text(self, text: str) -> float:
         if not text:
             return 0.0
         
@@ -297,7 +179,7 @@ class TesseractEngine(OCREngine):
         score += min(len(text) * 0.1, 10.0)
         
         chinese_chars = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
-        score += min(chinese_chars * 0.5, 20.0)
+        score += min(chinese_chars * 0.5, 30.0)
         
         alpha_chars = sum(1 for c in text if c.isalpha())
         score += min(alpha_chars * 0.3, 15.0)
@@ -313,9 +195,9 @@ class TesseractEngine(OCREngine):
         if spaces > 0:
             score += 5.0
         
-        special_chars = sum(1 for c in text if not c.isalnum() and not c.isspace())
-        if special_chars > 0 and len(text) > special_chars:
-            score += 3.0
+        valid_ratio = (chinese_chars + alpha_chars + digit_chars + spaces) / max(len(text), 1)
+        if valid_ratio > 0.5:
+            score += 10.0
         
         return score
     
@@ -323,26 +205,32 @@ class TesseractEngine(OCREngine):
         self._check_tesseract_available()
         
         try:
-            processed_image = self._preprocess_image(image)
-            lang = self._get_language_string()
-            config = self._get_tesseract_config()
+            processed_image = ImagePreprocessor.preprocess_for_ocr(image)
+            lang = self._language_string
             
             logger.info(f"Starting OCR recognition (lang={lang})...")
             
-            text, score = self._try_recognize_with_variants(
-                processed_image, lang, config
-            )
+            text, score = self._try_different_psm_modes(processed_image, lang)
             
             if not text:
-                logger.warning("No text recognized, trying without enhancement...")
-                text = pytesseract.image_to_string(
-                    image,
-                    lang=lang,
-                    config=config
-                ).strip()
+                logger.warning("No text recognized with processed image, trying original...")
+                text, score = self._try_different_psm_modes(image, lang)
             
-            text = text.strip()
-            logger.info(f"OCR recognition completed, text length: {len(text)}")
+            if not text:
+                logger.warning("No text recognized, trying simple config...")
+                try:
+                    text = pytesseract.image_to_string(
+                        processed_image,
+                        lang=lang,
+                        config='--psm 6 --oem 3'
+                    ).strip()
+                except Exception as e:
+                    logger.warning(f"Simple config also failed: {e}")
+            
+            if not text:
+                logger.warning("No text recognized at all")
+            else:
+                logger.info(f"OCR recognition completed, text length: {len(text)}")
             
             return text
             
@@ -364,34 +252,35 @@ class TesseractEngine(OCREngine):
         self._check_tesseract_available()
         
         try:
-            processed_image = self._preprocess_image(image)
-            lang = self._get_language_string()
-            config = self._get_tesseract_config(for_data=True)
+            processed_image = ImagePreprocessor.preprocess_for_ocr(image)
+            lang = self._language_string
             
             logger.info(f"Starting OCR recognition with details (lang={lang})...")
             
-            data = pytesseract.image_to_data(
-                processed_image,
-                lang=lang,
-                config=config,
-                output_type=pytesseract.Output.DICT
-            )
-            
-            raw_text, score = self._try_recognize_with_variants(
-                processed_image, lang, config
-            )
+            raw_text, score = self._try_different_psm_modes(processed_image, lang)
             
             if not raw_text:
                 raw_text = pytesseract.image_to_string(
-                    processed_image,
+                    image,
                     lang=lang,
-                    config=config
+                    config='--psm 6 --oem 3'
                 ).strip()
             
-            boxes = self._extract_text_boxes(data)
-            formatted_text = self._format_text_with_layout(boxes)
+            try:
+                data = pytesseract.image_to_data(
+                    processed_image,
+                    lang=lang,
+                    config=self._get_tesseract_config(for_data=True),
+                    output_type=pytesseract.Output.DICT
+                )
+                boxes = self._extract_text_boxes(data)
+                formatted_text = self._format_text_with_layout(boxes)
+            except Exception as e:
+                logger.warning(f"Failed to get detailed data: {e}")
+                boxes = []
+                formatted_text = raw_text
             
-            logger.info(f"OCR with details completed, text length: {len(formatted_text)}")
+            logger.info(f"OCR with details completed, text length: {len(formatted_text) if formatted_text else len(raw_text)}")
             
             return {
                 "text": formatted_text if formatted_text else raw_text,
@@ -536,11 +425,10 @@ class OCREngineFactory:
 def recognize_image(
     image: Image.Image,
     engine: str = "tesseract",
-    with_details: bool = True,
-    preprocess: bool = True
+    with_details: bool = True
 ) -> Optional[str]:
     try:
-        ocr_engine = OCREngineFactory.create(engine, preprocess=preprocess)
+        ocr_engine = OCREngineFactory.create(engine)
         
         if with_details:
             result = ocr_engine.recognize_with_details(image)
