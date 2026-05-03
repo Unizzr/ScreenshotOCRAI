@@ -5,7 +5,7 @@ class Config:
     APP_NAME = "Screenshot OCR Tool"
     VERSION = "1.0.0"
     
-    TESSERACT_PATH: Optional[str] = None
+    TESSERACT_PATH = r"D:\Tesseract-OCR\tesseract.exe"
     
     HOTKEY = "<ctrl>+<shift>+a"
     
