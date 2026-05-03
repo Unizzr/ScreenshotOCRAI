@@ -1,56 +1,317 @@
 import tkinter as tk
 from tkinter import messagebox
-from PIL import Image, ImageTk, ImageGrab
-from typing import Optional, Tuple
+from PIL import Image, ImageTk, ImageGrab, ImageDraw, ImageFont, ImageFilter
+from typing import Optional, Tuple, List, Dict, Any, Union, Callable
+from dataclasses import dataclass, field
+from enum import Enum
 from config import Config
 import logging
+import copy
 
 logger = logging.getLogger(__name__)
 
-class ScreenshotTool:
-    def __init__(self):
-        self.root: Optional[tk.Toplevel] = None
-        self.start_x: int = 0
-        self.start_y: int = 0
-        self.current_x: int = 0
-        self.current_y: int = 0
-        self.rect_id: Optional[int] = None
-        self.canvas: Optional[tk.Canvas] = None
-        self.screenshot_image: Optional[Image.Image] = None
-        self.result: Optional[Image.Image] = None
-        self._is_dragging: bool = False
-        self._resize_mode: Optional[str] = None
-        self._min_size: int = 20
-        self._border_size: int = 8
+
+class ToolType(Enum):
+    SELECT = "select"
+    RECTANGLE = "rectangle"
+    ARROW = "arrow"
+    PENCIL = "pencil"
+    TEXT = "text"
+    MOSAIC = "mosaic"
+
+
+class AnnotationType(Enum):
+    RECTANGLE = "rectangle"
+    ARROW = "arrow"
+    PENCIL = "pencil"
+    TEXT = "text"
+    MOSAIC = "mosaic"
+
+
+@dataclass
+class Annotation:
+    type: AnnotationType
+    points: List[Tuple[int, int]]
+    color: str
+    width: int
+    text: str = ""
+    font_size: int = 16
+    mosaic_block: int = 10
+    canvas_id: int = None
+
+
+@dataclass
+class SelectionState:
+    x1: int = 0
+    y1: int = 0
+    x2: int = 0
+    y2: int = 0
+    is_selected: bool = False
+    
+    @property
+    def width(self) -> int:
+        return abs(self.x2 - self.x1)
+    
+    @property
+    def height(self) -> int:
+        return abs(self.y2 - self.y1)
+    
+    @property
+    def min_x(self) -> int:
+        return min(self.x1, self.x2)
+    
+    @property
+    def max_x(self) -> int:
+        return max(self.x1, self.x2)
+    
+    @property
+    def min_y(self) -> int:
+        return min(self.y1, self.y2)
+    
+    @property
+    def max_y(self) -> int:
+        return max(self.y1, self.y2)
+    
+    def contains(self, x: int, y: int, padding: int = 0) -> bool:
+        return (self.min_x - padding <= x <= self.max_x + padding and
+                self.min_y - padding <= y <= self.max_y + padding)
+    
+    def to_tuple(self) -> Tuple[int, int, int, int]:
+        return (self.min_x, self.min_y, self.max_x, self.max_y)
+
+
+class HistoryStack:
+    def __init__(self, max_size: int = 50):
+        self._stack: List[List[Annotation]] = []
+        self._current_index: int = -1
+        self._max_size: int = max_size
+    
+    def push(self, state: List[Annotation]) -> None:
+        state_copy = copy.deepcopy(state)
         
+        if self._current_index < len(self._stack) - 1:
+            self._stack = self._stack[:self._current_index + 1]
+        
+        self._stack.append(state_copy)
+        
+        if len(self._stack) > self._max_size:
+            self._stack.pop(0)
+        else:
+            self._current_index += 1
+    
+    def undo(self) -> Optional[List[Annotation]]:
+        if self._current_index > 0:
+            self._current_index -= 1
+            return copy.deepcopy(self._stack[self._current_index])
+        return None
+    
+    def redo(self) -> Optional[List[Annotation]]:
+        if self._current_index < len(self._stack) - 1:
+            self._current_index += 1
+            return copy.deepcopy(self._stack[self._current_index])
+        return None
+    
+    def can_undo(self) -> bool:
+        return self._current_index > 0
+    
+    def can_redo(self) -> bool:
+        return self._current_index < len(self._stack) - 1
+    
+    def clear(self) -> None:
+        self._stack = []
+        self._current_index = -1
+
+
+class ResizeHandle:
+    def __init__(self, position: str, size: int = 8):
+        self.position = position
+        self.size = size
+        self.canvas_id: int = None
+        self.x: int = 0
+        self.y: int = 0
+    
+    def get_cursor(self) -> str:
+        cursors = {
+            "nw": "top_left_corner", "n": "top_side", "ne": "top_right_corner",
+            "w": "left_side", "e": "right_side",
+            "sw": "bottom_left_corner", "s": "bottom_side", "se": "bottom_right_corner"
+        }
+        return cursors.get(self.position, "cross")
+    
+    def contains(self, x: int, y: int) -> bool:
+        half = self.size // 2
+        return (self.x - half <= x <= self.x + half and
+                self.y - half <= y <= self.y + half)
+    
+    def get_rect(self) -> Tuple[int, int, int, int]:
+        half = self.size // 2
+        return (self.x - half, self.y - half, self.x + half, self.y + half)
+
+
+class ScreenshotTool:
+    ANNOTATION_COLORS = ["#ff0000", "#00ff00", "#0000ff", "#ffff00", "#ff00ff", "#00ffff"]
+    DEFAULT_COLOR = "#ff0000"
+    DEFAULT_LINE_WIDTH = 3
+    DEFAULT_TEXT_SIZE = 16
+    DEFAULT_MOSAIC_BLOCK = 10
+    
+    def __init__(self, parent: Optional[tk.Tk] = None):
+        self.parent = parent
+        self.root: Optional[tk.Toplevel] = None
+        self.canvas: Optional[tk.Canvas] = None
+        
+        self.screenshot_image: Optional[Image.Image] = None
+        self.photo: Optional[ImageTk.PhotoImage] = None
+        self.result: Optional[Image.Image] = None
+        self._cancelled: bool = False
+        
+        self.selection = SelectionState()
+        self._is_dragging: bool = False
+        self._drag_origin_x: int = 0
+        self._drag_origin_y: int = 0
+        self._drag_mode: Optional[str] = None
+        
+        self._current_tool: ToolType = ToolType.SELECT
+        self._current_color: str = self.DEFAULT_COLOR
+        self._line_width: int = self.DEFAULT_LINE_WIDTH
+        self._text_size: int = self.DEFAULT_TEXT_SIZE
+        self._mosaic_block: int = self.DEFAULT_MOSAIC_BLOCK
+        
+        self._is_annotating: bool = False
+        self._annotation_start: Tuple[int, int] = (0, 0)
+        self._temp_annotation_ids: List[int] = []
+        self._pencil_points: List[Tuple[int, int]] = []
+        
+        self._annotations: List[Annotation] = []
+        self._history: HistoryStack = HistoryStack()
+        
+        self._toolbar: Optional[tk.Frame] = None
+        self._tool_buttons: Dict[ToolType, tk.Button] = {}
+        self._color_buttons: List[tk.Button] = []
+        self._undo_button: Optional[tk.Button] = None
+        self._redo_button: Optional[tk.Button] = None
+        
+        self._info_label: Optional[int] = None
+        self._instruction_label: Optional[int] = None
+        
+        self._selection_rect_id: Optional[int] = None
+        self._overlay_ids: List[int] = []
+        self._resize_handles: List[ResizeHandle] = []
+        self._handle_size: int = 8
+        
+        self._mouse_x: int = 0
+        self._mouse_y: int = 0
+        
+        self._min_size: int = 20
+        self._border_threshold: int = 15
+        
+        self._text_input_window: Optional[tk.Toplevel] = None
+        self._text_input_entry: Optional[tk.Entry] = None
+        self._pending_text_pos: Tuple[int, int] = (0, 0)
+    
     def capture(self) -> Optional[Image.Image]:
         self.result = None
+        self._cancelled = False
+        self._annotations = []
+        self._history.clear()
+        self._current_tool = ToolType.SELECT
         
         try:
             logger.info("Starting screenshot capture...")
-            self.screenshot_image = ImageGrab.grab(all_screens=True)
-            logger.info(f"Screenshot captured: {self.screenshot_image.size}")
+            self._capture_screen()
         except Exception as e:
             logger.error(f"Failed to capture screenshot: {e}")
             messagebox.showerror("截图失败", f"无法捕获屏幕：\n{str(e)}")
             return None
         
-        self._create_screenshot_window()
-        self.root.mainloop()
+        try:
+            self._create_screenshot_window()
+            
+            if self.root:
+                logger.info("Entering screenshot window mainloop...")
+                self.root.mainloop()
+                logger.info("Screenshot window mainloop exited")
+                
+        except Exception as e:
+            logger.error(f"Error in screenshot window: {e}", exc_info=True)
+            try:
+                if self.root:
+                    self.root.destroy()
+            except Exception:
+                pass
         
         return self.result
     
-    def _create_screenshot_window(self):
-        self.root = tk.Toplevel()
+    def _capture_screen(self) -> None:
+        import platform
+        if platform.system() == 'Windows':
+            try:
+                from PIL import ImageGrab
+                self.screenshot_image = ImageGrab.grab(all_screens=True)
+            except Exception as e:
+                logger.warning(f"ImageGrab.grab failed: {e}, trying alternative method")
+                self._capture_screen_win32()
+        else:
+            self.screenshot_image = ImageGrab.grab(all_screens=True)
+        
+        logger.info(f"Screenshot captured: {self.screenshot_image.size}")
+    
+    def _capture_screen_win32(self) -> None:
+        try:
+            import win32gui
+            import win32ui
+            import win32con
+            import win32api
+            
+            hdesktop = win32gui.GetDesktopWindow()
+            left, top, right, bottom = win32gui.GetWindowRect(hdesktop)
+            width = right - left
+            height = bottom - top
+            
+            hwndDC = win32gui.GetWindowDC(hdesktop)
+            mfcDC = win32ui.CreateDCFromHandle(hwndDC)
+            saveDC = mfcDC.CreateCompatibleDC()
+            
+            saveBitMap = win32ui.CreateBitmap()
+            saveBitMap.CreateCompatibleBitmap(mfcDC, width, height)
+            
+            saveDC.SelectObject(saveBitMap)
+            
+            result = saveDC.BitBlt((0, 0), (width, height), mfcDC, (left, top), win32con.SRCCOPY)
+            
+            bmpinfo = saveBitMap.GetInfo()
+            bmpstr = saveBitMap.GetBitmapBits(True)
+            
+            self.screenshot_image = Image.frombuffer(
+                'RGB',
+                (bmpinfo['bmWidth'], bmpinfo['bmHeight']),
+                bmpstr, 'raw', 'BGRX', 0, 1
+            )
+            
+            win32gui.DeleteObject(saveBitMap.GetHandle())
+            saveDC.DeleteDC()
+            mfcDC.DeleteDC()
+            win32gui.ReleaseDC(hdesktop, hwndDC)
+            
+        except Exception as e2:
+            logger.error(f"Alternative screenshot method also failed: {e2}")
+            raise
+    
+    def _create_screenshot_window(self) -> None:
+        if self.parent:
+            self.root = tk.Toplevel(self.parent)
+        else:
+            self.root = tk.Toplevel()
+        
         self.root.attributes("-fullscreen", True)
         self.root.attributes("-topmost", True)
         self.root.configure(cursor="cross")
-        
-        self.root.bind("<Escape>", self._on_escape)
-        self.root.bind("<Motion>", self._on_motion)
+        self.root.focus_force()
+        self.root.lift()
         
         screen_width = self.root.winfo_screenwidth()
         screen_height = self.root.winfo_screenheight()
+        logger.info(f"Screen size: {screen_width}x{screen_height}")
         
         self.canvas = tk.Canvas(
             self.root,
@@ -61,322 +322,1009 @@ class ScreenshotTool:
         )
         self.canvas.pack(fill=tk.BOTH, expand=True)
         
-        self.photo = ImageTk.PhotoImage(self.screenshot_image)
-        self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo)
+        try:
+            self.photo = ImageTk.PhotoImage(self.screenshot_image)
+            self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo, tags="screenshot")
+        except Exception as e:
+            logger.error(f"Failed to display screenshot on canvas: {e}")
+            messagebox.showerror("错误", f"显示截图失败：\n{str(e)}")
+            self._close_window()
+            return
         
-        self.canvas.create_rectangle(
-            0, 0, screen_width, screen_height,
-            fill=Config.SCREENSHOT_BG,
+        self._create_overlay(screen_width, screen_height)
+        
+        self._create_instruction_label(screen_width, screen_height)
+        self._create_info_label()
+        self._create_toolbar(screen_width, screen_height)
+        self._init_resize_handles()
+        self._bind_events()
+        
+        self._history.push([])
+        
+        logger.info("Screenshot window created successfully")
+    
+    def _create_overlay(self, width: int, height: int) -> None:
+        self._overlay_ids = []
+        overlay_id = self.canvas.create_rectangle(
+            0, 0, width, height,
+            fill="black",
             stipple="gray25",
+            outline="",
             tags="overlay"
         )
+        self._overlay_ids.append(overlay_id)
+    
+    def _create_instruction_label(self, width: int, height: int) -> None:
+        self._instruction_label = self.canvas.create_text(
+            width // 2, 30,
+            text="拖拽选择区域 | ESC取消 | 工具栏可添加标注",
+            fill="white",
+            font=("Microsoft YaHei", 14, "bold"),
+            tags="instruction"
+        )
+    
+    def _create_info_label(self) -> None:
+        self._info_label = self.canvas.create_text(
+            100, 100,
+            text="",
+            fill="#00ff00",
+            font=("Microsoft YaHei", 10, "bold"),
+            anchor=tk.NW,
+            tags="info_label"
+        )
+    
+    def _create_toolbar(self, screen_width: int, screen_height: int) -> None:
+        toolbar_height = 50
+        toolbar_y = screen_height - toolbar_height - 20
+        
+        self._toolbar = tk.Frame(
+            self.root,
+            bg="#2d2d2d",
+            relief=tk.RAISED,
+            bd=2
+        )
+        
+        toolbar_x = (screen_width - 600) // 2
+        self._toolbar.place(
+            x=toolbar_x,
+            y=toolbar_y,
+            width=600,
+            height=toolbar_height
+        )
+        
+        tools = [
+            (ToolType.SELECT, "选择", "✚"),
+            (ToolType.RECTANGLE, "矩形", "□"),
+            (ToolType.ARROW, "箭头", "➔"),
+            (ToolType.PENCIL, "画笔", "✏"),
+            (ToolType.TEXT, "文字", "T"),
+            (ToolType.MOSAIC, "马赛克", "▓"),
+        ]
+        
+        for i, (tool_type, label, icon) in enumerate(tools):
+            btn = tk.Button(
+                self._toolbar,
+                text=icon,
+                font=("Segoe UI Symbol", 14),
+                bg="#3d3d3d",
+                fg="white",
+                activebackground="#555555",
+                activeforeground="white",
+                relief=tk.FLAT,
+                padx=10,
+                pady=5,
+                cursor="hand2",
+                command=lambda t=tool_type: self._set_tool(t)
+            )
+            btn.pack(side=tk.LEFT, padx=2, pady=5)
+            self._tool_buttons[tool_type] = btn
+        
+        self._tool_buttons[ToolType.SELECT].config(bg="#0078d4")
+        
+        sep = tk.Frame(self._toolbar, bg="#555555", width=2)
+        sep.pack(side=tk.LEFT, fill=tk.Y, padx=10, pady=8)
+        
+        for color in self.ANNOTATION_COLORS:
+            btn = tk.Button(
+                self._toolbar,
+                text="",
+                bg=color,
+                width=2,
+                height=1,
+                relief=tk.RAISED,
+                cursor="hand2",
+                command=lambda c=color: self._set_color(c)
+            )
+            btn.pack(side=tk.LEFT, padx=2, pady=10)
+            self._color_buttons.append(btn)
+        
+        sep2 = tk.Frame(self._toolbar, bg="#555555", width=2)
+        sep2.pack(side=tk.LEFT, fill=tk.Y, padx=10, pady=8)
+        
+        self._undo_button = tk.Button(
+            self._toolbar,
+            text="↩",
+            font=("Segoe UI Symbol", 14),
+            bg="#3d3d3d",
+            fg="gray",
+            activebackground="#555555",
+            activeforeground="white",
+            relief=tk.FLAT,
+            padx=8,
+            pady=5,
+            cursor="hand2",
+            command=self._undo,
+            state=tk.DISABLED
+        )
+        self._undo_button.pack(side=tk.LEFT, padx=2, pady=5)
+        
+        self._redo_button = tk.Button(
+            self._toolbar,
+            text="↪",
+            font=("Segoe UI Symbol", 14),
+            bg="#3d3d3d",
+            fg="gray",
+            activebackground="#555555",
+            activeforeground="white",
+            relief=tk.FLAT,
+            padx=8,
+            pady=5,
+            cursor="hand2",
+            command=self._redo,
+            state=tk.DISABLED
+        )
+        self._redo_button.pack(side=tk.LEFT, padx=2, pady=5)
+        
+        sep3 = tk.Frame(self._toolbar, bg="#555555", width=2)
+        sep3.pack(side=tk.LEFT, fill=tk.Y, padx=10, pady=8)
+        
+        complete_btn = tk.Button(
+            self._toolbar,
+            text="完成 ✓",
+            font=("Microsoft YaHei", 11, "bold"),
+            bg="#0078d4",
+            fg="white",
+            activebackground="#106ebe",
+            activeforeground="white",
+            relief=tk.FLAT,
+            padx=15,
+            pady=5,
+            cursor="hand2",
+            command=self._confirm_selection
+        )
+        complete_btn.pack(side=tk.LEFT, padx=5, pady=5)
+    
+    def _init_resize_handles(self) -> None:
+        positions = ["nw", "n", "ne", "w", "e", "sw", "s", "se"]
+        self._resize_handles = [ResizeHandle(pos, self._handle_size) for pos in positions]
+    
+    def _bind_events(self) -> None:
+        self.root.bind("<Escape>", self._on_escape)
+        self.root.bind("<Motion>", self._on_motion)
+        self.root.bind("<FocusOut>", self._on_focus_out)
+        self.root.bind("<Key>", self._on_key)
+        self.root.bind("<Return>", self._on_return_key)
+        self.root.bind("<KP_Enter>", self._on_return_key)
+        self.root.bind("<Control-z>", lambda e: self._undo())
+        self.root.bind("<Control-y>", lambda e: self._redo())
+        self.root.bind("<Control-Shift-Z>", lambda e: self._redo())
         
         self.canvas.bind("<Button-1>", self._on_click)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Motion>", self._on_canvas_motion)
-        self.root.bind("<Key>", self._on_key)
+    
+    def _set_tool(self, tool: ToolType) -> None:
+        self._current_tool = tool
         
-        self.instruction = self.canvas.create_text(
-            screen_width // 2, 30,
-            text="鼠标拖拽选择区域 | ESC取消 | 回车确认",
-            fill="white",
-            font=("Microsoft YaHei", 14, "bold"),
-            tags="instruction"
-        )
+        for tool_type, btn in self._tool_buttons.items():
+            btn.config(bg="#3d3d3d" if tool_type != tool else "#0078d4")
         
-        self.size_label = None
+        cursor = "cross"
+        if tool == ToolType.SELECT:
+            cursor = "cross"
+        elif tool == ToolType.TEXT:
+            cursor = "xterm"
         
-    def _on_click(self, event: tk.Event):
-        x, y = event.x, event.y
+        self.canvas.configure(cursor=cursor)
+    
+    def _set_color(self, color: str) -> None:
+        self._current_color = color
         
-        if self.rect_id and self._is_in_border(x, y):
-            self._resize_mode = self._get_resize_mode(x, y)
-            self._is_dragging = True
-            self.start_x, self.start_y = x, y
-            return
-        
-        self.start_x = x
-        self.start_y = y
-        self.current_x = x
-        self.current_y = y
-        self._is_dragging = True
-        self._resize_mode = None
-        
-        if self.rect_id:
-            self.canvas.delete(self.rect_id)
-            self.canvas.delete("selection_overlay")
-            self.rect_id = None
-            
-    def _on_drag(self, event: tk.Event):
-        if not self._is_dragging:
-            return
-        
-        x, y = event.x, event.y
-        
-        if self._resize_mode and self.rect_id:
-            self._resize_selection(x, y)
-        else:
-            self.current_x = x
-            self.current_y = y
-            self._update_selection()
-            
-    def _on_release(self, event: tk.Event):
-        self._is_dragging = False
-        self._resize_mode = None
-        
-    def _on_motion(self, event: tk.Event):
-        pass
-        
-    def _on_canvas_motion(self, event: tk.Event):
-        x, y = event.x, event.y
-        
-        if self.rect_id:
-            if self._is_in_border(x, y):
-                cursor = self._get_cursor_for_mode(self._get_resize_mode(x, y))
-                self.canvas.configure(cursor=cursor)
+        for btn in self._color_buttons:
+            bg = btn.cget("bg")
+            if bg == color:
+                btn.config(relief=tk.SUNKEN, bd=2)
             else:
-                self.canvas.configure(cursor="fleur")
-        else:
-            self.canvas.configure(cursor="cross")
-            
-    def _is_in_border(self, x: int, y: int) -> bool:
-        if not self.rect_id:
-            return False
-            
-        coords = self.canvas.coords(self.rect_id)
-        if not coords or len(coords) < 4:
-            return False
-            
-        x1, y1, x2, y2 = coords
-        border = self._border_size
+                btn.config(relief=tk.RAISED, bd=1)
+    
+    def _update_undo_redo_buttons(self) -> None:
+        if self._undo_button:
+            if self._history.can_undo():
+                self._undo_button.config(fg="white", state=tk.NORMAL)
+            else:
+                self._undo_button.config(fg="gray", state=tk.DISABLED)
         
-        return (
-            (x <= x1 + border and x >= x1 - border) or
-            (x >= x2 - border and x <= x2 + border) or
-            (y <= y1 + border and y >= y1 - border) or
-            (y >= y2 - border and y <= y2 + border)
+        if self._redo_button:
+            if self._history.can_redo():
+                self._redo_button.config(fg="white", state=tk.NORMAL)
+            else:
+                self._redo_button.config(fg="gray", state=tk.DISABLED)
+    
+    def _on_click(self, event: tk.Event) -> None:
+        x, y = event.x, event.y
+        self._mouse_x, self._mouse_y = x, y
+        
+        if self._current_tool == ToolType.SELECT:
+            self._handle_select_click(x, y)
+        elif self._current_tool == ToolType.TEXT:
+            self._start_text_input(x, y)
+        else:
+            self._start_annotation(x, y)
+    
+    def _handle_select_click(self, x: int, y: int) -> None:
+        if self.selection.is_selected:
+            handle = self._get_handle_at(x, y)
+            if handle:
+                self._drag_mode = handle.position
+                self._is_dragging = True
+                self._drag_origin_x, self._drag_origin_y = x, y
+                return
+            
+            if self.selection.contains(x, y):
+                self._drag_mode = "move"
+                self._is_dragging = True
+                self._drag_origin_x, self._drag_origin_y = x, y
+                return
+        
+        self.selection.x1 = x
+        self.selection.y1 = y
+        self.selection.x2 = x
+        self.selection.y2 = y
+        self._is_dragging = True
+        self._drag_mode = "create"
+        self.selection.is_selected = False
+    
+    def _start_annotation(self, x: int, y: int) -> None:
+        self._is_annotating = True
+        self._annotation_start = (x, y)
+        self._temp_annotation_ids = []
+        self._pencil_points = [(x, y)]
+    
+    def _start_text_input(self, x: int, y: int) -> None:
+        if self._text_input_window:
+            try:
+                self._text_input_window.destroy()
+            except:
+                pass
+        
+        self._pending_text_pos = (x, y)
+        
+        self._text_input_window = tk.Toplevel(self.root)
+        self._text_input_window.overrideredirect(True)
+        self._text_input_window.attributes("-topmost", True)
+        
+        entry_frame = tk.Frame(self._text_input_window, bg="white", relief=tk.SOLID, bd=1)
+        entry_frame.pack(fill=tk.BOTH, expand=True)
+        
+        self._text_input_entry = tk.Entry(
+            entry_frame,
+            font=("Microsoft YaHei", self._text_size),
+            bg="white",
+            fg="black",
+            insertbackground="black",
+            relief=tk.FLAT,
+            width=20
+        )
+        self._text_input_entry.pack(padx=5, pady=5)
+        self._text_input_entry.focus_set()
+        
+        window_width = 300
+        window_height = 40
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        
+        pos_x = min(x, screen_width - window_width)
+        pos_y = min(y, screen_height - window_height)
+        
+        self._text_input_window.geometry(f"{window_width}x{window_height}+{pos_x}+{pos_y}")
+        
+        self._text_input_entry.bind("<Return>", self._on_text_confirm)
+        self._text_input_entry.bind("<Escape>", self._on_text_cancel)
+        self._text_input_entry.bind("<FocusOut>", self._on_text_cancel)
+    
+    def _on_text_confirm(self, event: tk.Event = None) -> None:
+        if not self._text_input_entry:
+            return
+        
+        text = self._text_input_entry.get()
+        if text.strip():
+            annotation = Annotation(
+                type=AnnotationType.TEXT,
+                points=[self._pending_text_pos],
+                color=self._current_color,
+                width=self._text_size,
+                text=text,
+                font_size=self._text_size
+            )
+            self._add_annotation(annotation)
+        
+        self._close_text_input()
+    
+    def _on_text_cancel(self, event: tk.Event = None) -> None:
+        self._close_text_input()
+    
+    def _close_text_input(self) -> None:
+        if self._text_input_window:
+            try:
+                self._text_input_window.destroy()
+            except:
+                pass
+            self._text_input_window = None
+            self._text_input_entry = None
+    
+    def _on_drag(self, event: tk.Event) -> None:
+        x, y = event.x, event.y
+        self._mouse_x, self._mouse_y = x, y
+        
+        if self._is_dragging and self._current_tool == ToolType.SELECT:
+            self._handle_select_drag(x, y)
+        elif self._is_annotating:
+            self._handle_annotation_drag(x, y)
+        
+        self._update_info_label()
+    
+    def _handle_select_drag(self, x: int, y: int) -> None:
+        dx = x - self._drag_origin_x
+        dy = y - self._drag_origin_y
+        
+        if self._drag_mode == "create":
+            self.selection.x2 = x
+            self.selection.y2 = y
+            if self.selection.width >= self._min_size or self.selection.height >= self._min_size:
+                self.selection.is_selected = True
+        elif self._drag_mode == "move":
+            self.selection.x1 += dx
+            self.selection.y1 += dy
+            self.selection.x2 += dx
+            self.selection.y2 += dy
+        else:
+            self._resize_selection(self._drag_mode, dx, dy)
+        
+        self._drag_origin_x, self._drag_origin_y = x, y
+        self._update_selection_display()
+    
+    def _resize_selection(self, mode: str, dx: int, dy: int) -> None:
+        x1, y1, x2, y2 = self.selection.x1, self.selection.y1, self.selection.x2, self.selection.y2
+        
+        if mode == "nw":
+            self.selection.x1 += dx
+            self.selection.y1 += dy
+        elif mode == "n":
+            self.selection.y1 += dy
+        elif mode == "ne":
+            self.selection.x2 += dx
+            self.selection.y1 += dy
+        elif mode == "w":
+            self.selection.x1 += dx
+        elif mode == "e":
+            self.selection.x2 += dx
+        elif mode == "sw":
+            self.selection.x1 += dx
+            self.selection.y2 += dy
+        elif mode == "s":
+            self.selection.y2 += dy
+        elif mode == "se":
+            self.selection.x2 += dx
+            self.selection.y2 += dy
+    
+    def _handle_annotation_drag(self, x: int, y: int) -> None:
+        for item_id in self._temp_annotation_ids:
+            try:
+                self.canvas.delete(item_id)
+            except:
+                pass
+        self._temp_annotation_ids = []
+        
+        if self._current_tool == ToolType.RECTANGLE:
+            rect_id = self.canvas.create_rectangle(
+                self._annotation_start[0], self._annotation_start[1],
+                x, y,
+                outline=self._current_color,
+                width=self._line_width,
+                tags="temp_annotation"
+            )
+            self._temp_annotation_ids.append(rect_id)
+        
+        elif self._current_tool == ToolType.ARROW:
+            arrow_id = self._draw_arrow(
+                self._annotation_start[0], self._annotation_start[1],
+                x, y,
+                self._current_color,
+                self._line_width
+            )
+            self._temp_annotation_ids.append(arrow_id)
+        
+        elif self._current_tool == ToolType.PENCIL:
+            self._pencil_points.append((x, y))
+            if len(self._pencil_points) >= 2:
+                for i in range(len(self._pencil_points) - 1):
+                    line_id = self.canvas.create_line(
+                        self._pencil_points[i][0], self._pencil_points[i][1],
+                        self._pencil_points[i + 1][0], self._pencil_points[i + 1][1],
+                        fill=self._current_color,
+                        width=self._line_width,
+                        capstyle=tk.ROUND,
+                        smooth=True,
+                        tags="temp_annotation"
+                    )
+                    self._temp_annotation_ids.append(line_id)
+        
+        elif self._current_tool == ToolType.MOSAIC:
+            mosaic_id = self._draw_mosaic_preview(
+                self._annotation_start[0], self._annotation_start[1],
+                x, y
+            )
+            if mosaic_id:
+                self._temp_annotation_ids.append(mosaic_id)
+    
+    def _draw_arrow(
+        self, 
+        x1: int, y1: int, 
+        x2: int, y2: int, 
+        color: str, 
+        width: int
+    ) -> int:
+        import math
+        
+        line_id = self.canvas.create_line(
+            x1, y1, x2, y2,
+            fill=color,
+            width=width,
+            capstyle=tk.ROUND,
+            tags="temp_annotation"
         )
         
-    def _get_resize_mode(self, x: int, y: int) -> str:
-        if not self.rect_id:
-            return "move"
-            
-        coords = self.canvas.coords(self.rect_id)
-        x1, y1, x2, y2 = coords
-        border = self._border_size
+        arrow_length = 15 + width * 2
+        arrow_angle = math.pi / 6
         
-        on_left = x <= x1 + border
-        on_right = x >= x2 - border
-        on_top = y <= y1 + border
-        on_bottom = y >= y2 - border
+        angle = math.atan2(y2 - y1, x2 - x1)
         
-        if on_left and on_top:
-            return "nw"
-        elif on_right and on_top:
-            return "ne"
-        elif on_left and on_bottom:
-            return "sw"
-        elif on_right and on_bottom:
-            return "se"
-        elif on_left:
-            return "w"
-        elif on_right:
-            return "e"
-        elif on_top:
-            return "n"
-        elif on_bottom:
-            return "s"
-        else:
-            return "move"
-            
-    def _get_cursor_for_mode(self, mode: str) -> str:
-        cursors = {
-            "nw": "top_left_corner",
-            "ne": "top_right_corner",
-            "sw": "bottom_left_corner",
-            "se": "bottom_right_corner",
-            "n": "top_side",
-            "s": "bottom_side",
-            "w": "left_side",
-            "e": "right_side",
-            "move": "fleur"
-        }
-        return cursors.get(mode, "cross")
+        arrow_x1 = x2 - arrow_length * math.cos(angle - arrow_angle)
+        arrow_y1 = y2 - arrow_length * math.sin(angle - arrow_angle)
+        arrow_x2 = x2 - arrow_length * math.cos(angle + arrow_angle)
+        arrow_y2 = y2 - arrow_length * math.sin(angle + arrow_angle)
         
-    def _resize_selection(self, x: int, y: int):
-        if not self.rect_id:
-            return
-            
-        coords = self.canvas.coords(self.rect_id)
-        x1, y1, x2, y2 = coords
-        dx = x - self.start_x
-        dy = y - self.start_y
+        self.canvas.create_polygon(
+            x2, y2, arrow_x1, arrow_y1, arrow_x2, arrow_y2,
+            fill=color,
+            outline=color,
+            tags="temp_annotation"
+        )
         
-        new_x1, new_y1, new_x2, new_y2 = x1, y1, x2, y2
+        return line_id
+    
+    def _draw_mosaic_preview(self, x1: int, y1: int, x2: int, y2: int) -> Optional[int]:
+        min_x, max_x = min(x1, x2), max(x1, x2)
+        min_y, max_y = min(y1, y2), max(y1, y2)
         
-        if self._resize_mode == "move":
-            new_x1 = x1 + dx
-            new_y1 = y1 + dy
-            new_x2 = x2 + dx
-            new_y2 = y2 + dy
-        elif self._resize_mode == "w":
-            new_x1 = max(0, x1 + dx)
-        elif self._resize_mode == "e":
-            new_x2 = x2 + dx
-        elif self._resize_mode == "n":
-            new_y1 = max(0, y1 + dy)
-        elif self._resize_mode == "s":
-            new_y2 = y2 + dy
-        elif self._resize_mode == "nw":
-            new_x1 = max(0, x1 + dx)
-            new_y1 = max(0, y1 + dy)
-        elif self._resize_mode == "ne":
-            new_x2 = x2 + dx
-            new_y1 = max(0, y1 + dy)
-        elif self._resize_mode == "sw":
-            new_x1 = max(0, x1 + dx)
-            new_y2 = y2 + dy
-        elif self._resize_mode == "se":
-            new_x2 = x2 + dx
-            new_y2 = y2 + dy
-            
-        if abs(new_x2 - new_x1) >= self._min_size and abs(new_y2 - new_y1) >= self._min_size:
-            self.start_x, self.start_y = x, y
-            self.canvas.coords(self.rect_id, new_x1, new_y1, new_x2, new_y2)
-            self._update_selection_overlay(new_x1, new_y1, new_x2, new_y2)
-            self._update_size_label(new_x1, new_y1, new_x2, new_y2)
-            
-    def _update_selection(self):
-        x1, y1 = min(self.start_x, self.current_x), min(self.start_y, self.current_y)
-        x2, y2 = max(self.start_x, self.current_x), max(self.start_y, self.current_y)
+        if max_x - min_x < 5 or max_y - min_y < 5:
+            return None
         
-        if x2 - x1 < self._min_size or y2 - y1 < self._min_size:
-            return
+        return self.canvas.create_rectangle(
+            min_x, min_y, max_x, max_y,
+            outline=self._current_color,
+            width=2,
+            dash=(5, 5),
+            tags="temp_annotation"
+        )
+    
+    def _on_release(self, event: tk.Event) -> None:
+        x, y = event.x, event.y
+        
+        if self._is_dragging:
+            self._is_dragging = False
+            self._drag_mode = None
+            if self.selection.width >= self._min_size or self.selection.height >= self._min_size:
+                self.selection.is_selected = True
+        
+        if self._is_annotating:
+            self._is_annotating = False
+            self._finalize_annotation(x, y)
+        
+        self._update_selection_display()
+        self._update_info_label()
+    
+    def _finalize_annotation(self, x: int, y: int) -> None:
+        for item_id in self._temp_annotation_ids:
+            try:
+                self.canvas.delete(item_id)
+            except:
+                pass
+        self._temp_annotation_ids = []
+        
+        annotation = None
+        
+        if self._current_tool == ToolType.RECTANGLE:
+            if abs(x - self._annotation_start[0]) >= 5 or abs(y - self._annotation_start[1]) >= 5:
+                annotation = Annotation(
+                    type=AnnotationType.RECTANGLE,
+                    points=[self._annotation_start, (x, y)],
+                    color=self._current_color,
+                    width=self._line_width
+                )
+        
+        elif self._current_tool == ToolType.ARROW:
+            if abs(x - self._annotation_start[0]) >= 5 or abs(y - self._annotation_start[1]) >= 5:
+                annotation = Annotation(
+                    type=AnnotationType.ARROW,
+                    points=[self._annotation_start, (x, y)],
+                    color=self._current_color,
+                    width=self._line_width
+                )
+        
+        elif self._current_tool == ToolType.PENCIL:
+            if len(self._pencil_points) >= 2:
+                annotation = Annotation(
+                    type=AnnotationType.PENCIL,
+                    points=self._pencil_points.copy(),
+                    color=self._current_color,
+                    width=self._line_width
+                )
+        
+        elif self._current_tool == ToolType.MOSAIC:
+            if abs(x - self._annotation_start[0]) >= 5 or abs(y - self._annotation_start[1]) >= 5:
+                annotation = Annotation(
+                    type=AnnotationType.MOSAIC,
+                    points=[self._annotation_start, (x, y)],
+                    color="",
+                    width=0,
+                    mosaic_block=self._mosaic_block
+                )
+        
+        if annotation:
+            self._add_annotation(annotation)
+        
+        self._pencil_points = []
+    
+    def _add_annotation(self, annotation: Annotation) -> None:
+        self._annotations.append(annotation)
+        self._draw_annotation(annotation)
+        self._history.push(self._annotations)
+        self._update_undo_redo_buttons()
+    
+    def _draw_annotation(self, annotation: Annotation) -> None:
+        if annotation.type == AnnotationType.RECTANGLE:
+            if len(annotation.points) >= 2:
+                annotation.canvas_id = self.canvas.create_rectangle(
+                    annotation.points[0][0], annotation.points[0][1],
+                    annotation.points[1][0], annotation.points[1][1],
+                    outline=annotation.color,
+                    width=annotation.width,
+                    tags="annotation"
+                )
+        
+        elif annotation.type == AnnotationType.ARROW:
+            if len(annotation.points) >= 2:
+                annotation.canvas_id = self._draw_arrow_on_canvas(
+                    annotation.points[0][0], annotation.points[0][1],
+                    annotation.points[1][0], annotation.points[1][1],
+                    annotation.color,
+                    annotation.width
+                )
+        
+        elif annotation.type == AnnotationType.PENCIL:
+            if len(annotation.points) >= 2:
+                points_flat = []
+                for p in annotation.points:
+                    points_flat.extend(p)
+                
+                annotation.canvas_id = self.canvas.create_line(
+                    *points_flat,
+                    fill=annotation.color,
+                    width=annotation.width,
+                    capstyle=tk.ROUND,
+                    smooth=True,
+                    tags="annotation"
+                )
+        
+        elif annotation.type == AnnotationType.TEXT:
+            if annotation.points and annotation.text:
+                x, y = annotation.points[0]
+                annotation.canvas_id = self.canvas.create_text(
+                    x, y,
+                    text=annotation.text,
+                    fill=annotation.color,
+                    font=("Microsoft YaHei", annotation.font_size),
+                    anchor=tk.NW,
+                    tags="annotation"
+                )
+    
+    def _draw_arrow_on_canvas(
+        self, 
+        x1: int, y1: int, 
+        x2: int, y2: int, 
+        color: str, 
+        width: int
+    ) -> int:
+        import math
+        
+        line_id = self.canvas.create_line(
+            x1, y1, x2, y2,
+            fill=color,
+            width=width,
+            capstyle=tk.ROUND,
+            tags="annotation"
+        )
+        
+        arrow_length = 15 + width * 2
+        arrow_angle = math.pi / 6
+        
+        angle = math.atan2(y2 - y1, x2 - x1)
+        
+        arrow_x1 = x2 - arrow_length * math.cos(angle - arrow_angle)
+        arrow_y1 = y2 - arrow_length * math.sin(angle - arrow_angle)
+        arrow_x2 = x2 - arrow_length * math.cos(angle + arrow_angle)
+        arrow_y2 = y2 - arrow_length * math.sin(angle + arrow_angle)
+        
+        self.canvas.create_polygon(
+            x2, y2, arrow_x1, arrow_y1, arrow_x2, arrow_y2,
+            fill=color,
+            outline=color,
+            tags="annotation"
+        )
+        
+        return line_id
+    
+    def _undo(self) -> None:
+        previous_state = self._history.undo()
+        if previous_state is not None:
+            self._annotations = previous_state
+            self._redraw_annotations()
+            self._update_undo_redo_buttons()
+    
+    def _redo(self) -> None:
+        next_state = self._history.redo()
+        if next_state is not None:
+            self._annotations = next_state
+            self._redraw_annotations()
+            self._update_undo_redo_buttons()
+    
+    def _redraw_annotations(self) -> None:
+        self.canvas.delete("annotation")
+        
+        for annotation in self._annotations:
+            self._draw_annotation(annotation)
+    
+    def _get_handle_at(self, x: int, y: int) -> Optional[ResizeHandle]:
+        for handle in self._resize_handles:
+            if handle.contains(x, y):
+                return handle
+        return None
+    
+    def _update_selection_display(self) -> None:
+        if self._selection_rect_id:
+            try:
+                self.canvas.delete(self._selection_rect_id)
+            except:
+                pass
+        
+        for handle in self._resize_handles:
+            if handle.canvas_id:
+                try:
+                    self.canvas.delete(handle.canvas_id)
+                except:
+                    pass
+                handle.canvas_id = None
+        
+        for overlay_id in self._overlay_ids:
+            try:
+                self.canvas.delete(overlay_id)
+            except:
+                pass
+        
+        if self.selection.is_selected and (self.selection.width >= self._min_size or self.selection.height >= self._min_size):
+            screen_width = self.root.winfo_screenwidth()
+            screen_height = self.root.winfo_screenheight()
             
-        if self.rect_id:
-            self.canvas.coords(self.rect_id, x1, y1, x2, y2)
-        else:
-            self.rect_id = self.canvas.create_rectangle(
+            x1, y1 = self.selection.min_x, self.selection.min_y
+            x2, y2 = self.selection.max_x, self.selection.max_y
+            
+            self._overlay_ids = []
+            
+            if x1 > 0:
+                overlay = self.canvas.create_rectangle(
+                    0, 0, x1, screen_height,
+                    fill="black",
+                    stipple="gray25",
+                    outline="",
+                    tags="selection_overlay"
+                )
+                self._overlay_ids.append(overlay)
+            if x2 < screen_width:
+                overlay = self.canvas.create_rectangle(
+                    x2, 0, screen_width, screen_height,
+                    fill="black",
+                    stipple="gray25",
+                    outline="",
+                    tags="selection_overlay"
+                )
+                self._overlay_ids.append(overlay)
+            if y1 > 0:
+                overlay = self.canvas.create_rectangle(
+                    x1, 0, x2, y1,
+                    fill="black",
+                    stipple="gray25",
+                    outline="",
+                    tags="selection_overlay"
+                )
+                self._overlay_ids.append(overlay)
+            if y2 < screen_height:
+                overlay = self.canvas.create_rectangle(
+                    x1, y2, x2, screen_height,
+                    fill="black",
+                    stipple="gray25",
+                    outline="",
+                    tags="selection_overlay"
+                )
+                self._overlay_ids.append(overlay)
+            
+            self._selection_rect_id = self.canvas.create_rectangle(
                 x1, y1, x2, y2,
-                outline=Config.SCREENSHOT_COLOR,
+                outline="#00ff00",
                 width=2,
                 tags="selection"
             )
             
-        self._update_selection_overlay(x1, y1, x2, y2)
-        self._update_size_label(x1, y1, x2, y2)
+            self._update_resize_handles(x1, y1, x2, y2)
+    
+    def _update_resize_handles(self, x1: int, y1: int, x2: int, y2: int) -> None:
+        cx = (x1 + x2) // 2
+        cy = (y1 + y2) // 2
         
-    def _update_selection_overlay(self, x1: int, y1: int, x2: int, y2: int):
-        self.canvas.delete("selection_overlay")
+        handle_positions = {
+            "nw": (x1, y1),
+            "n": (cx, y1),
+            "ne": (x2, y1),
+            "w": (x1, cy),
+            "e": (x2, cy),
+            "sw": (x1, y2),
+            "s": (cx, y2),
+            "se": (x2, y2),
+        }
         
-        screen_width = self.root.winfo_screenwidth()
-        screen_height = self.root.winfo_screenheight()
-        
-        overlay_fill = Config.SCREENSHOT_BG
-        
-        if x1 > 0:
-            self.canvas.create_rectangle(
-                0, 0, x1, screen_height,
-                fill=overlay_fill,
-                stipple="gray25",
-                outline="",
-                tags="selection_overlay"
+        for handle in self._resize_handles:
+            handle.x, handle.y = handle_positions[handle.position]
+            rect = handle.get_rect()
+            handle.canvas_id = self.canvas.create_rectangle(
+                rect[0], rect[1], rect[2], rect[3],
+                fill="white",
+                outline="#00ff00",
+                width=1,
+                tags="resize_handle"
             )
-        if x2 < screen_width:
-            self.canvas.create_rectangle(
-                x2, 0, screen_width, screen_height,
-                fill=overlay_fill,
-                stipple="gray25",
-                outline="",
-                tags="selection_overlay"
-            )
-        if y1 > 0:
-            self.canvas.create_rectangle(
-                x1, 0, x2, y1,
-                fill=overlay_fill,
-                stipple="gray25",
-                outline="",
-                tags="selection_overlay"
-            )
-        if y2 < screen_height:
-            self.canvas.create_rectangle(
-                x1, y2, x2, screen_height,
-                fill=overlay_fill,
-                stipple="gray25",
-                outline="",
-                tags="selection_overlay"
-            )
+    
+    def _update_info_label(self) -> None:
+        if self.selection.is_selected:
+            x1, y1 = self.selection.min_x, self.selection.min_y
+            x2, y2 = self.selection.max_x, self.selection.max_y
+            w, h = self.selection.width, self.selection.height
             
-    def _update_size_label(self, x1: int, y1: int, x2: int, y2: int):
-        if self.size_label:
-            self.canvas.delete(self.size_label)
-            
-        width = abs(x2 - x1)
-        height = abs(y2 - y1)
+            text = f"位置: ({x1}, {y1}) - ({x2}, {y2}) | 尺寸: {w} × {h}"
+        else:
+            text = f"鼠标位置: ({self._mouse_x}, {self._mouse_y})"
         
-        label_y = min(y1 - 25, self.root.winfo_screenheight() - 50)
-        if label_y < 0:
-            label_y = y2 + 5
+        try:
+            self.canvas.itemconfig(self._info_label, text=text)
             
-        self.size_label = self.canvas.create_text(
-            (x1 + x2) // 2, label_y,
-            text=f"{width} x {height}",
-            fill=Config.SCREENSHOT_COLOR,
-            font=("Microsoft YaHei", 10, "bold"),
-            tags="size_label"
-        )
+            label_y = self.root.winfo_screenheight() - 80
+            label_x = 20
+            
+            self.canvas.coords(self._info_label, label_x, label_y)
+        except:
+            pass
+    
+    def _on_canvas_motion(self, event: tk.Event) -> None:
+        x, y = event.x, event.y
+        self._mouse_x, self._mouse_y = x, y
         
-    def _on_key(self, event: tk.Event):
+        if self._current_tool == ToolType.SELECT and self.selection.is_selected:
+            handle = self._get_handle_at(x, y)
+            if handle:
+                self.canvas.configure(cursor=handle.get_cursor())
+            elif self.selection.contains(x, y):
+                self.canvas.configure(cursor="fleur")
+            else:
+                self.canvas.configure(cursor="cross")
+        
+        self._update_info_label()
+    
+    def _on_motion(self, event: tk.Event) -> None:
+        pass
+    
+    def _on_key(self, event: tk.Event) -> None:
         if event.keysym == "Escape":
             self._on_escape(event)
         elif event.keysym == "Return":
             self._confirm_selection()
-            
-    def _on_escape(self, event: tk.Event):
-        logger.info("Screenshot cancelled by user")
+    
+    def _on_return_key(self, event: tk.Event) -> None:
+        logger.info("Return key pressed")
+        self._confirm_selection()
+    
+    def _on_escape(self, event: tk.Event = None) -> None:
+        if self._text_input_window:
+            self._close_text_input()
+            return
+        
+        logger.info("Screenshot cancelled by user (ESC)")
+        self._cancelled = True
         self.result = None
         self._close_window()
+    
+    def _on_focus_out(self, event: tk.Event) -> None:
+        logger.debug("Screenshot window lost focus")
+    
+    def _confirm_selection(self) -> None:
+        self._close_text_input()
         
-    def _confirm_selection(self):
-        if not self.rect_id:
-            messagebox.showwarning("提示", "请先选择一个区域")
+        if not self.selection.is_selected:
+            logger.info("No selection made")
             return
-            
-        coords = self.canvas.coords(self.rect_id)
-        if not coords or len(coords) < 4:
-            return
-            
-        x1, y1, x2, y2 = coords
         
-        if abs(x2 - x1) < self._min_size or abs(y2 - y1) < self._min_size:
+        x1, y1, x2, y2 = self.selection.to_tuple()
+        
+        if self.selection.width < self._min_size or self.selection.height < self._min_size:
+            logger.warning("Selection too small")
             messagebox.showwarning("提示", "选择区域太小")
             return
-            
-        left = int(min(x1, x2))
-        top = int(min(y1, y2))
-        right = int(max(x1, x2))
-        bottom = int(max(y1, y2))
+        
+        logger.info(f"Cropping screenshot: ({x1}, {y1}) to ({x2}, {y2})")
         
         try:
-            logger.info(f"Cropping screenshot: ({left}, {top}) to ({right}, {bottom})")
-            self.result = self.screenshot_image.crop((left, top, right, bottom))
+            self.result = self.screenshot_image.crop((x1, y1, x2, y2))
+            
+            if self._annotations:
+                self.result = self._apply_annotations_to_image(self.result, x1, y1)
+            
             logger.info(f"Cropped image size: {self.result.size}")
         except Exception as e:
             logger.error(f"Failed to crop screenshot: {e}")
             messagebox.showerror("错误", f"截图裁剪失败：\n{str(e)}")
             self.result = None
-            
-        self._close_window()
         
-    def _close_window(self):
+        self._close_window()
+    
+    def _apply_annotations_to_image(
+        self, 
+        image: Image.Image, 
+        offset_x: int, 
+        offset_y: int
+    ) -> Image.Image:
+        result = image.copy()
+        draw = ImageDraw.Draw(result)
+        
+        for annotation in self._annotations:
+            if annotation.type == AnnotationType.RECTANGLE:
+                if len(annotation.points) >= 2:
+                    x1 = annotation.points[0][0] - offset_x
+                    y1 = annotation.points[0][1] - offset_y
+                    x2 = annotation.points[1][0] - offset_x
+                    y2 = annotation.points[1][1] - offset_y
+                    draw.rectangle(
+                        [x1, y1, x2, y2],
+                        outline=annotation.color,
+                        width=annotation.width
+                    )
+            
+            elif annotation.type == AnnotationType.ARROW:
+                if len(annotation.points) >= 2:
+                    x1 = annotation.points[0][0] - offset_x
+                    y1 = annotation.points[0][1] - offset_y
+                    x2 = annotation.points[1][0] - offset_x
+                    y2 = annotation.points[1][1] - offset_y
+                    self._draw_arrow_on_image(draw, x1, y1, x2, y2, annotation.color, annotation.width)
+            
+            elif annotation.type == AnnotationType.PENCIL:
+                if len(annotation.points) >= 2:
+                    points = [
+                        (p[0] - offset_x, p[1] - offset_y) 
+                        for p in annotation.points
+                    ]
+                    draw.line(
+                        points,
+                        fill=annotation.color,
+                        width=annotation.width
+                    )
+            
+            elif annotation.type == AnnotationType.TEXT:
+                if annotation.points and annotation.text:
+                    x = annotation.points[0][0] - offset_x
+                    y = annotation.points[0][1] - offset_y
+                    try:
+                        font = ImageFont.truetype("msyh.ttc", annotation.font_size)
+                    except:
+                        try:
+                            font = ImageFont.truetype("arial.ttf", annotation.font_size)
+                        except:
+                            font = ImageFont.load_default()
+                    
+                    draw.text(
+                        (x, y),
+                        annotation.text,
+                        fill=annotation.color,
+                        font=font
+                    )
+            
+            elif annotation.type == AnnotationType.MOSAIC:
+                if len(annotation.points) >= 2:
+                    x1 = max(0, min(annotation.points[0][0], annotation.points[1][0]) - offset_x)
+                    y1 = max(0, min(annotation.points[0][1], annotation.points[1][1]) - offset_y)
+                    x2 = min(result.width, max(annotation.points[0][0], annotation.points[1][0]) - offset_x)
+                    y2 = min(result.height, max(annotation.points[0][1], annotation.points[1][1]) - offset_y)
+                    
+                    region = result.crop((x1, y1, x2, y2))
+                    block_size = annotation.mosaic_block
+                    
+                    small = region.resize(
+                        (max(1, region.width // block_size), max(1, region.height // block_size)),
+                        Image.Resampling.NEAREST
+                    )
+                    mosaic = small.resize(region.size, Image.Resampling.NEAREST)
+                    result.paste(mosaic, (x1, y1))
+        
+        return result
+    
+    def _draw_arrow_on_image(
+        self, 
+        draw: ImageDraw.ImageDraw,
+        x1: int, y1: int, 
+        x2: int, y2: int, 
+        color: str, 
+        width: int
+    ) -> None:
+        import math
+        
+        draw.line([x1, y1, x2, y2], fill=color, width=width)
+        
+        arrow_length = 15 + width * 2
+        arrow_angle = math.pi / 6
+        
+        angle = math.atan2(y2 - y1, x2 - x1)
+        
+        arrow_x1 = x2 - arrow_length * math.cos(angle - arrow_angle)
+        arrow_y1 = y2 - arrow_length * math.sin(angle - arrow_angle)
+        arrow_x2 = x2 - arrow_length * math.cos(angle + arrow_angle)
+        arrow_y2 = y2 - arrow_length * math.sin(angle + arrow_angle)
+        
+        draw.polygon(
+            [(x2, y2), (arrow_x1, arrow_y1), (arrow_x2, arrow_y2)],
+            fill=color
+        )
+    
+    def _close_window(self) -> None:
+        logger.info("Closing screenshot window...")
+        
+        self._close_text_input()
+        
         if self.root:
-            self.root.quit()
-            self.root.destroy()
+            try:
+                self.root.quit()
+            except Exception as e:
+                logger.warning(f"Error quitting mainloop: {e}")
+            
+            try:
+                self.root.destroy()
+            except Exception as e:
+                logger.warning(f"Error destroying window: {e}")
+            
             self.root = None
             self.canvas = None
-            self.rect_id = None
-            
+            self._toolbar = None
+        
+        logger.info("Screenshot window closed")
+
+
 def take_screenshot() -> Optional[Image.Image]:
     tool = ScreenshotTool()
     return tool.capture()
