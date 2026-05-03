@@ -522,5 +522,190 @@ def recognize_image(
         raise OCREngineError(f"OCR 识别失败：{str(e)}") from e
 
 
+class FastImagePreprocessor:
+    @staticmethod
+    def preprocess_for_ocr(
+        image: Image.Image,
+        enable_preprocess: bool = True
+    ) -> Image.Image:
+        if not enable_preprocess:
+            return image.copy() if image.mode != 'RGB' else image
+        
+        try:
+            return FastImagePreprocessor._enhance_image_fast(image)
+        except Exception as e:
+            logger.warning(f"Fast preprocessing failed: {e}")
+            return image.copy()
+    
+    @staticmethod
+    def _enhance_image_fast(image: Image.Image) -> Image.Image:
+        processed = image.copy()
+        
+        if processed.mode != 'RGB':
+            processed = processed.convert('RGB')
+        
+        width, height = processed.size
+        target_min = 600
+        target_max = 2000
+        
+        min_dim = min(width, height)
+        max_dim = max(width, height)
+        
+        if min_dim < target_min:
+            scale = target_min / min_dim
+            new_width = int(width * scale)
+            new_height = int(height * scale)
+            processed = processed.resize((new_width, new_height), Image.Resampling.LANCZOS)
+        elif max_dim > target_max:
+            scale = target_max / max_dim
+            new_width = int(width * scale)
+            new_height = int(height * scale)
+            processed = processed.resize((new_width, new_height), Image.Resampling.LANCZOS)
+        
+        enhancer = ImageEnhance.Contrast(processed)
+        processed = enhancer.enhance(1.5)
+        
+        enhancer = ImageEnhance.Sharpness(processed)
+        processed = enhancer.enhance(1.8)
+        
+        return processed
+
+
+class FastOCREngine(OCREngine):
+    def __init__(self, preprocess: bool = True):
+        self._preprocess = preprocess
+        self._tesseract_cmd = Config.get_tesseract_cmd()
+        self._languages: List[str] = []
+        self._language_string = ""
+        
+        try:
+            self._check_tesseract_available()
+        except Exception as e:
+            logger.warning(f"Tesseract not immediately available: {e}")
+    
+    def _check_tesseract_available(self) -> None:
+        try:
+            pytesseract.pytesseract.tesseract_cmd = self._tesseract_cmd
+            
+            version = pytesseract.get_tesseract_version()
+            logger.info(f"Tesseract version: {version}")
+            
+            self._languages = pytesseract.get_languages()
+            logger.info(f"Available Tesseract languages: {self._languages}")
+            
+            self._language_string = self._get_language_string()
+            logger.info(f"Using language: {self._language_string}")
+            
+        except pytesseract.TesseractNotFoundError as e:
+            logger.error(f"Tesseract not found at: {self._tesseract_cmd}")
+            raise TesseractNotFoundError(
+                f"Tesseract OCR 引擎未找到！\n\n"
+                f"当前配置路径: {self._tesseract_cmd}\n\n"
+                f"请确保已安装 Tesseract OCR。\n"
+                f"下载地址：https://github.com/UB-Mannheim/tesseract/wiki\n\n"
+                f"如需指定自定义路径，请修改 config.py 中的 TESSERACT_PATH。"
+            ) from e
+        except Exception as e:
+            logger.error(f"Tesseract check failed: {e}")
+            raise TesseractNotFoundError(
+                f"Tesseract OCR 检查失败：{str(e)}\n\n"
+                f"请确保已正确安装 Tesseract OCR。"
+            ) from e
+    
+    def _get_language_string(self) -> str:
+        if 'chi_sim' in self._languages:
+            if 'eng' in self._languages:
+                return 'chi_sim+eng'
+            return 'chi_sim'
+        elif 'chi_tra' in self._languages:
+            if 'eng' in self._languages:
+                return 'chi_tra+eng'
+            return 'chi_tra'
+        elif 'eng' in self._languages:
+            return 'eng'
+        else:
+            if self._languages:
+                logger.warning(f"Using first available language: {self._languages[0]}")
+                return self._languages[0]
+            logger.warning("No languages found, using default 'eng'")
+            return 'eng'
+    
+    def _build_config(self, psm: int = 6) -> str:
+        parts = [
+            f'--psm {psm}',
+            '--oem 3',
+            '-c preserve_interword_spaces=1',
+            '-c page_separator=""',
+        ]
+        return ' '.join(parts)
+    
+    def recognize(self, image: Image.Image) -> str:
+        if not self._languages:
+            self._check_tesseract_available()
+        
+        try:
+            processed_image = FastImagePreprocessor.preprocess_for_ocr(
+                image, 
+                enable_preprocess=self._preprocess
+            )
+            
+            lang = self._language_string
+            
+            logger.info(f"Starting Fast OCR recognition (lang={lang})")
+            
+            config = self._build_config(6)
+            text = pytesseract.image_to_string(
+                processed_image,
+                lang=lang,
+                config=config
+            ).strip()
+            
+            if not text:
+                config = self._build_config(11)
+                text = pytesseract.image_to_string(
+                    processed_image,
+                    lang=lang,
+                    config=config
+                ).strip()
+            
+            if not text:
+                config = self._build_config(3)
+                text = pytesseract.image_to_string(
+                    processed_image,
+                    lang=lang,
+                    config=config
+                ).strip()
+            
+            if text:
+                logger.info(f"Fast OCR completed, text length: {len(text)}")
+            else:
+                logger.warning("Fast OCR: No text recognized from image")
+            
+            return text
+            
+        except TesseractNotFoundError:
+            raise
+        except Exception as e:
+            logger.error(f"Fast OCR recognition failed: {e}", exc_info=True)
+            raise RecognitionError(
+                f"文字识别失败：{str(e)}\n\n"
+                f"请确保截图清晰，文字对比度高。"
+            ) from e
+    
+    def recognize_with_details(self, image: Image.Image) -> Dict[str, Any]:
+        text = self.recognize(image)
+        return {
+            "text": text,
+            "raw_text": text,
+            "boxes": [],
+            "engine": "tesseract_fast",
+            "language": self._language_string,
+            "preprocessed": self._preprocess
+        }
+
+
+OCREngineFactory.register_engine("tesseract_fast", FastOCREngine)
+
+
 def register_custom_engine(name: str, engine_class: type) -> None:
     OCREngineFactory.register_engine(name, engine_class)

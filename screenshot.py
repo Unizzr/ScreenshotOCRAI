@@ -238,9 +238,9 @@ class ScreenshotTool:
             self._create_screenshot_window()
             
             if self.root:
-                logger.info("Entering screenshot window mainloop...")
-                self.root.mainloop()
-                logger.info("Screenshot window mainloop exited")
+                logger.info("Waiting for screenshot window...")
+                self.root.wait_window()
+                logger.info("Screenshot window closed")
                 
         except Exception as e:
             logger.error(f"Error in screenshot window: {e}", exc_info=True)
@@ -1437,11 +1437,6 @@ class ScreenshotTool:
         self._close_text_input()
         
         if self.root:
-            try:
-                self.root.quit()
-            except Exception as e:
-                logger.warning(f"Error quitting mainloop: {e}")
-            
             try:
                 self.root.destroy()
             except Exception as e:

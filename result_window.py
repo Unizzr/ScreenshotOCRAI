@@ -219,7 +219,6 @@ class ResultWindowManager:
         self._is_showing = False
         
         try:
-            window.quit()
             window.destroy()
         except Exception as e:
             logger.error(f"Error closing result window: {e}")
@@ -447,7 +446,6 @@ class ResultWindow:
                 
         if self.window:
             try:
-                self.window.quit()
                 self.window.destroy()
             except Exception as e:
                 logger.error(f"Error destroying result window: {e}")

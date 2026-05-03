@@ -4,10 +4,11 @@ import threading
 import logging
 import queue
 from typing import Optional, Callable, Any, Dict, List
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import tkinter as tk
 from tkinter import messagebox
+import time
 
 from config import Config
 from logger_config import setup_logger
@@ -20,7 +21,7 @@ from exceptions import (
     get_error_message
 )
 from screenshot import ScreenshotTool
-from ocr import OCREngineFactory, TesseractEngine
+from ocr import OCREngineFactory, TesseractEngine, FastOCREngine
 from result_window import ResultWindowManager
 from hotkey import HotkeyManager
 from tray import TrayIconManager
@@ -38,6 +39,7 @@ class TaskType(Enum):
     SHOW_INFO = "show_info"
     EXIT = "exit"
     CHECK_TESSERACT = "check_tesseract"
+    CANCEL_CURRENT = "cancel_current"
 
 @dataclass
 class UITask:
@@ -51,21 +53,52 @@ class UITask:
 
 class AppState:
     def __init__(self):
-        self._is_busy = False
+        self._is_screenshot_active = False
+        self._is_ocr_active = False
         self._is_running = False
         self._lock = threading.Lock()
         self._tesseract_available = False
         self._tesseract_languages: List[str] = []
+        self._cancel_requested = False
+        self._current_ocr_thread: Optional[threading.Thread] = None
         
     @property
     def is_busy(self) -> bool:
         with self._lock:
-            return self._is_busy
-            
-    @is_busy.setter
-    def is_busy(self, value: bool):
+            return self._is_screenshot_active or self._is_ocr_active
+    
+    @property
+    def is_screenshot_active(self) -> bool:
         with self._lock:
-            self._is_busy = value
+            return self._is_screenshot_active
+            
+    @is_screenshot_active.setter
+    def is_screenshot_active(self, value: bool):
+        with self._lock:
+            self._is_screenshot_active = value
+            
+    @property
+    def is_ocr_active(self) -> bool:
+        with self._lock:
+            return self._is_ocr_active
+            
+    @is_ocr_active.setter
+    def is_ocr_active(self, value: bool):
+        with self._lock:
+            self._is_ocr_active = value
+            
+    @property
+    def cancel_requested(self) -> bool:
+        with self._lock:
+            return self._cancel_requested
+            
+    def request_cancel(self):
+        with self._lock:
+            self._cancel_requested = True
+            
+    def reset_cancel(self):
+        with self._lock:
+            self._cancel_requested = False
             
     @property
     def is_running(self) -> bool:
@@ -190,14 +223,7 @@ class ScreenshotOCRApp:
         self._ui_queue.put(task)
         
     def _queue_screenshot(self):
-        if self.state.is_busy:
-            logger.warning("Screenshot requested but busy")
-            self._queue_task(UITask(
-                TaskType.SHOW_WARNING,
-                {"message": "正在处理中，请稍候...", "title": "提示"}
-            ))
-            return
-            
+        logger.info("Screenshot requested")
         self._queue_task(UITask(TaskType.SCREENSHOT))
         
     def _queue_result(self, text: str):
@@ -233,11 +259,15 @@ class ScreenshotOCRApp:
     def _do_screenshot(self):
         logger.info("Starting screenshot in main thread...")
         
-        if self.state.is_busy:
-            logger.warning("Already busy, skipping screenshot")
+        if self.state.is_screenshot_active:
+            logger.info("Screenshot already active, skipping")
             return
             
-        self.state.is_busy = True
+        if self.state.is_ocr_active:
+            logger.info("OCR is active, but allowing new screenshot request")
+        
+        self.state.is_screenshot_active = True
+        self.state.reset_cancel()
         
         try:
             tool = ScreenshotTool(self.root)
@@ -245,10 +275,12 @@ class ScreenshotOCRApp:
             
             if screenshot is None:
                 logger.info("Screenshot cancelled by user")
-                self.state.is_busy = False
+                self.state.is_screenshot_active = False
                 return
                 
             logger.info(f"Screenshot captured: {screenshot.size}")
+            self.state.is_screenshot_active = False
+            self.state.is_ocr_active = True
             
             thread = threading.Thread(
                 target=self._ocr_worker,
@@ -260,10 +292,11 @@ class ScreenshotOCRApp:
         except Exception as e:
             logger.error(f"Screenshot error: {e}", exc_info=True)
             self._queue_error(f"截图失败：\n{str(e)}", "截图错误")
-            self.state.is_busy = False
+            self.state.is_screenshot_active = False
             
     def _ocr_worker(self, screenshot):
         logger.info("Starting OCR in background thread...")
+        start_time = time.time()
         
         try:
             if not self.state.tesseract_available:
@@ -277,13 +310,12 @@ class ScreenshotOCRApp:
                         "下载地址：https://github.com/UB-Mannheim/tesseract/wiki",
                         "OCR 引擎缺失"
                     )
-                    self.state.is_busy = False
+                    self.state.is_ocr_active = False
                     return
                     
             try:
-                engine = TesseractEngine(preprocess=True)
-                result = engine.recognize_with_details(screenshot)
-                text = result.get("text", "")
+                engine = FastOCREngine(preprocess=True)
+                text = engine.recognize(screenshot)
                 
                 if not text or not text.strip():
                     logger.warning("No text recognized")
@@ -292,10 +324,11 @@ class ScreenshotOCRApp:
                         "请确保截图区域包含清晰的文字。",
                         "识别结果"
                     )
-                    self.state.is_busy = False
+                    self.state.is_ocr_active = False
                     return
-                    
-                logger.info(f"OCR completed, text length: {len(text)}")
+                
+                elapsed = time.time() - start_time
+                logger.info(f"OCR completed in {elapsed:.2f}s, text length: {len(text)}")
                 self._queue_result(text)
                 
             except TesseractNotFoundError as e:
@@ -319,7 +352,7 @@ class ScreenshotOCRApp:
                 screenshot.close()
             except Exception:
                 pass
-            self.state.is_busy = False
+            self.state.is_ocr_active = False
             
     def _do_show_result(self, text: str):
         logger.info("Showing result window in main thread...")
