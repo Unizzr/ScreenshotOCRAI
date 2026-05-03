@@ -117,6 +117,8 @@ class TesseractEngine(OCREngine):
         
         try:
             self._check_tesseract_available()
+        except TesseractNotFoundError:
+            raise
         except Exception as e:
             logger.warning(f"Tesseract not immediately available: {e}")
     
@@ -580,6 +582,8 @@ class FastOCREngine(OCREngine):
         
         try:
             self._check_tesseract_available()
+        except TesseractNotFoundError:
+            raise
         except Exception as e:
             logger.warning(f"Tesseract not immediately available: {e}")
     

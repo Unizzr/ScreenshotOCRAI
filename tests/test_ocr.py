@@ -77,7 +77,9 @@ class TestOCREngineFactory:
         OCREngineFactory.register_engine("mock", MockEngine)
         assert "mock" in OCREngineFactory.get_available_engines()
     
-    def test_create_known_engine(self):
+    @patch.object(TesseractEngine, '_check_tesseract_available')
+    def test_create_known_engine(self, mock_check):
+        mock_check.return_value = None
         engine = OCREngineFactory.create("tesseract")
         assert isinstance(engine, TesseractEngine)
     
@@ -107,7 +109,7 @@ class TestTesseractEngine:
     @patch('pytesseract.get_tesseract_version')
     def test_check_tesseract_available_failure(self, mock_version):
         from pytesseract import TesseractNotFoundError as PTError
-        mock_version.side_effect = PTError("Test error")
+        mock_version.side_effect = PTError
         
         with pytest.raises(TesseractNotFoundError):
             TesseractEngine(preprocess=False)
@@ -157,25 +159,33 @@ class TestTesseractEngine:
         assert "language" in result
         assert result["engine"] == "tesseract"
     
-    def test_score_recognition_empty(self):
+    @patch.object(TesseractEngine, '_check_tesseract_available')
+    def test_score_recognition_empty(self, mock_check):
+        mock_check.return_value = None
         engine = TesseractEngine(preprocess=False)
         engine._languages = ['eng']
         score = engine._score_recognition("")
         assert score == 0.0
     
-    def test_score_recognition_chinese(self):
+    @patch.object(TesseractEngine, '_check_tesseract_available')
+    def test_score_recognition_chinese(self, mock_check):
+        mock_check.return_value = None
         engine = TesseractEngine(preprocess=False)
         engine._languages = ['chi_sim']
         score = engine._score_recognition("你好世界")
         assert score > 0.0
     
-    def test_score_recognition_mixed(self):
+    @patch.object(TesseractEngine, '_check_tesseract_available')
+    def test_score_recognition_mixed(self, mock_check):
+        mock_check.return_value = None
         engine = TesseractEngine(preprocess=False)
         engine._languages = ['chi_sim', 'eng']
         score = engine._score_recognition("Hello 你好 123")
         assert score > 0.0
     
-    def test_get_language_string_priority(self):
+    @patch.object(TesseractEngine, '_check_tesseract_available')
+    def test_get_language_string_priority(self, mock_check):
+        mock_check.return_value = None
         engine = TesseractEngine(preprocess=False)
         engine._languages = ['chi_sim', 'eng']
         lang_str = engine._get_language_string()
@@ -241,14 +251,18 @@ class TestRecognitionScenarios:
 
 class TestPSMConfigs:
     
-    def test_build_config_default(self):
+    @patch.object(TesseractEngine, '_check_tesseract_available')
+    def test_build_config_default(self, mock_check):
+        mock_check.return_value = None
         engine = TesseractEngine(preprocess=False)
         engine._languages = ['eng']
         config = engine._build_config(psm=6)
         assert '--psm 6' in config
         assert '--oem 3' in config
     
-    def test_build_config_various_psm(self):
+    @patch.object(TesseractEngine, '_check_tesseract_available')
+    def test_build_config_various_psm(self, mock_check):
+        mock_check.return_value = None
         engine = TesseractEngine(preprocess=False)
         engine._languages = ['eng']
         

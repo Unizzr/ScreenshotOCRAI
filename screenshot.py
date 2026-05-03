@@ -140,7 +140,7 @@ class ResizeHandle:
         return cursors.get(self.position, "cross")
     
     def contains(self, x: int, y: int) -> bool:
-        half = self.size
+        half = self.size // 2
         return (self.x - half <= x <= self.x + half and
                 self.y - half <= y <= self.y + half)
     
