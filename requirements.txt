@@ -1,0 +1,4 @@
+Pillow>=10.0.0
+pytesseract>=0.3.10
+pynput>=1.7.6
+pywin32>=306;sys_platform=='win32'
