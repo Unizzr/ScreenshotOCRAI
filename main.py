@@ -3,190 +3,387 @@ import os
 import threading
 import logging
 import queue
-from typing import Optional, Callable, Any
+from typing import Optional, Callable, Any, Dict, List
+from dataclasses import dataclass
+from enum import Enum
 import tkinter as tk
 from tkinter import messagebox
 
 from config import Config
 from logger_config import setup_logger
 from exceptions import (
+    ScreenshotOCRError,
     ScreenshotError, 
     OCREngineError, 
     TesseractNotFoundError,
     RecognitionError,
     get_error_message
 )
-from screenshot import take_screenshot
-from ocr import recognize_image, OCREngineFactory
-from result_window import ResultWindow, LoadingWindow
+from screenshot import ScreenshotTool
+from ocr import OCREngineFactory, TesseractEngine
+from result_window import ResultWindowManager
 from hotkey import HotkeyManager
-from tray import create_tray_icon, TrayIcon
+from tray import TrayIconManager
 
 logger = setup_logger(
     name="screenshot_ocr",
     level=logging.INFO
 )
 
+class TaskType(Enum):
+    SCREENSHOT = "screenshot"
+    SHOW_RESULT = "show_result"
+    SHOW_ERROR = "show_error"
+    SHOW_WARNING = "show_warning"
+    SHOW_INFO = "show_info"
+    EXIT = "exit"
+    CHECK_TESSERACT = "check_tesseract"
+
+@dataclass
 class UITask:
-    def __init__(self, func: Callable, *args, **kwargs):
-        self.func = func
-        self.args = args
-        self.kwargs = kwargs
-        self.result = None
-        self.exception = None
-        self._done = threading.Event()
+    task_type: TaskType
+    data: Dict[str, Any] = None
+    callback: Callable = None
+    
+    def __post_init__(self):
+        if self.data is None:
+            self.data = {}
+
+class AppState:
+    def __init__(self):
+        self._is_busy = False
+        self._is_running = False
+        self._lock = threading.Lock()
+        self._tesseract_available = False
+        self._tesseract_languages: List[str] = []
         
-    def execute(self):
-        try:
-            self.result = self.func(*self.args, **self.kwargs)
-        except Exception as e:
-            self.exception = e
-            logger.error(f"UI task execution error: {e}")
-        finally:
-            self._done.set()
+    @property
+    def is_busy(self) -> bool:
+        with self._lock:
+            return self._is_busy
             
-    def wait(self, timeout: float = None):
-        self._done.wait(timeout)
-        if self.exception:
-            raise self.exception
-        return self.result
+    @is_busy.setter
+    def is_busy(self, value: bool):
+        with self._lock:
+            self._is_busy = value
+            
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._is_running
+            
+    @is_running.setter
+    def is_running(self, value: bool):
+        with self._lock:
+            self._is_running = value
+            
+    @property
+    def tesseract_available(self) -> bool:
+        with self._lock:
+            return self._tesseract_available
+            
+    @tesseract_available.setter
+    def tesseract_available(self, value: bool):
+        with self._lock:
+            self._tesseract_available = value
+            
+    @property
+    def tesseract_languages(self) -> List[str]:
+        with self._lock:
+            return self._tesseract_languages.copy()
+            
+    def set_tesseract_languages(self, langs: List[str]):
+        with self._lock:
+            self._tesseract_languages = list(langs)
 
 class ScreenshotOCRApp:
     def __init__(self):
-        self.hotkey_manager: Optional[HotkeyManager] = None
-        self.tray_icon: Optional[TrayIcon] = None
-        self._is_running: bool = False
-        self._is_busy: bool = False
-        self._lock: threading.Lock = threading.Lock()
+        self.state = AppState()
         
         self.root: Optional[tk.Tk] = None
         self._ui_queue: queue.Queue = queue.Queue()
-        self._check_interval: int = 100
+        self._check_interval: int = 50
+        
+        self.hotkey_manager: Optional[HotkeyManager] = None
+        self.tray_manager: Optional[TrayIconManager] = None
+        self.result_manager: Optional[ResultWindowManager] = None
         
     def _init_tk_root(self):
-        if self.root is None:
-            logger.info("Initializing tkinter root...")
-            self.root = tk.Tk()
-            self.root.withdraw()
-            self.root.title(Config.APP_NAME)
+        if self.root is not None:
+            return
             
-            self._process_ui_queue()
-            
-            logger.info("tkinter root initialized")
-            
+        logger.info("Initializing tkinter root in main thread...")
+        
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.root.title(Config.APP_NAME)
+        
+        self.root.protocol("WM_DELETE_WINDOW", self._on_root_close)
+        
+        logger.info("tkinter root initialized")
+        
+    def _on_root_close(self):
+        logger.info("Root window close requested")
+        self._queue_exit()
+        
     def _process_ui_queue(self):
         try:
             while True:
                 task = self._ui_queue.get_nowait()
+                
                 if task is None:
                     continue
                     
                 if isinstance(task, UITask):
-                    task.execute()
+                    self._execute_ui_task(task)
                 else:
                     logger.warning(f"Unknown task type in queue: {type(task)}")
                     
         except queue.Empty:
             pass
             
-        if self.root and self._is_running:
+        if self.root and self.state.is_running:
             self.root.after(self._check_interval, self._process_ui_queue)
             
-    def _run_on_main_thread(self, func: Callable, *args, **kwargs) -> Any:
-        if self.root is None:
-            raise RuntimeError("Tkinter root not initialized")
+    def _execute_ui_task(self, task: UITask):
+        try:
+            logger.debug(f"Executing UI task: {task.task_type}")
             
-        if threading.current_thread() is threading.main_thread():
-            return func(*args, **kwargs)
+            if task.task_type == TaskType.SCREENSHOT:
+                self._do_screenshot()
+                
+            elif task.task_type == TaskType.SHOW_RESULT:
+                text = task.data.get("text", "")
+                self._do_show_result(text)
+                
+            elif task.task_type == TaskType.SHOW_ERROR:
+                message = task.data.get("message", "")
+                title = task.data.get("title", "错误")
+                messagebox.showerror(title, message)
+                
+            elif task.task_type == TaskType.SHOW_WARNING:
+                message = task.data.get("message", "")
+                title = task.data.get("title", "警告")
+                messagebox.showwarning(title, message)
+                
+            elif task.task_type == TaskType.SHOW_INFO:
+                message = task.data.get("message", "")
+                title = task.data.get("title", "提示")
+                messagebox.showinfo(title, message)
+                
+            elif task.task_type == TaskType.EXIT:
+                self._do_exit()
+                
+            elif task.task_type == TaskType.CHECK_TESSERACT:
+                self._do_check_tesseract()
+                
+            if task.callback:
+                try:
+                    task.callback()
+                except Exception as e:
+                    logger.error(f"Error in task callback: {e}")
+                    
+        except Exception as e:
+            logger.error(f"Error executing UI task {task.task_type}: {e}", exc_info=True)
             
-        task = UITask(func, *args, **kwargs)
+    def _queue_task(self, task: UITask):
         self._ui_queue.put(task)
         
-        return task.wait(timeout=30)
-        
-    def _show_info_safe(self, message: str, title: str = "提示"):
-        def _show():
-            messagebox.showinfo(title, message)
+    def _queue_screenshot(self):
+        if self.state.is_busy:
+            logger.warning("Screenshot requested but busy")
+            self._queue_task(UITask(
+                TaskType.SHOW_WARNING,
+                {"message": "正在处理中，请稍候...", "title": "提示"}
+            ))
+            return
             
-        self._run_on_main_thread(_show)
+        self._queue_task(UITask(TaskType.SCREENSHOT))
         
-    def _show_error_safe(self, message: str, title: str = "错误"):
-        def _show():
-            messagebox.showerror(title, message)
+    def _queue_result(self, text: str):
+        self._queue_task(UITask(
+            TaskType.SHOW_RESULT,
+            {"text": text}
+        ))
+        
+    def _queue_error(self, message: str, title: str = "错误"):
+        self._queue_task(UITask(
+            TaskType.SHOW_ERROR,
+            {"message": message, "title": title}
+        ))
+        
+    def _queue_warning(self, message: str, title: str = "警告"):
+        self._queue_task(UITask(
+            TaskType.SHOW_WARNING,
+            {"message": message, "title": title}
+        ))
+        
+    def _queue_info(self, message: str, title: str = "提示"):
+        self._queue_task(UITask(
+            TaskType.SHOW_INFO,
+            {"message": message, "title": title}
+        ))
+        
+    def _queue_exit(self):
+        self._queue_task(UITask(TaskType.EXIT))
+        
+    def _queue_check_tesseract(self):
+        self._queue_task(UITask(TaskType.CHECK_TESSERACT))
+        
+    def _do_screenshot(self):
+        logger.info("Starting screenshot in main thread...")
+        
+        if self.state.is_busy:
+            logger.warning("Already busy, skipping screenshot")
+            return
             
-        self._run_on_main_thread(_show)
-        
-    def _show_warning_safe(self, message: str, title: str = "警告"):
-        def _show():
-            messagebox.showwarning(title, message)
-            
-        self._run_on_main_thread(_show)
-        
-    def _show_result_window(self, text: str):
-        def _show():
-            window = ResultWindow(text=text, parent=self.root)
-            window.show()
-            
-        self._run_on_main_thread(_show)
-        
-    def start(self) -> None:
-        logger.info(f"Starting {Config.APP_NAME} v{Config.VERSION}")
-        
-        self._init_tk_root()
-        
-        self._check_dependencies()
-        
-        self._check_tesseract_available()
-        
-        self._setup_hotkey()
-        
-        self._setup_tray()
-        
-        self._is_running = True
-        
-        self._show_info_safe(
-            f"{Config.APP_NAME} 已启动！\n\n"
-            f"快捷键: {Config.HOTKEY}\n"
-            f"图标已添加到系统托盘",
-            "启动成功"
-        )
-        
-        logger.info("Application is running in background")
+        self.state.is_busy = True
         
         try:
-            if self.root:
-                self.root.mainloop()
-        except KeyboardInterrupt:
-            logger.info("Received KeyboardInterrupt")
-            self.stop()
+            tool = ScreenshotTool(self.root)
+            screenshot = tool.capture()
             
-    def stop(self) -> None:
-        logger.info("Stopping application...")
-        self._is_running = False
-        
-        if self.hotkey_manager:
-            try:
-                self.hotkey_manager.stop()
-            except Exception as e:
-                logger.error(f"Error stopping hotkey manager: {e}")
-            
-        if self.tray_icon:
-            try:
-                self.tray_icon.stop()
-            except Exception as e:
-                logger.error(f"Error stopping tray icon: {e}")
-            
-        if self.root:
-            try:
-                self.root.quit()
-                self.root.destroy()
-            except Exception as e:
-                logger.error(f"Error destroying root window: {e}")
+            if screenshot is None:
+                logger.info("Screenshot cancelled by user")
+                self.state.is_busy = False
+                return
                 
-        logger.info("Application stopped")
-        sys.exit(0)
+            logger.info(f"Screenshot captured: {screenshot.size}")
+            
+            thread = threading.Thread(
+                target=self._ocr_worker,
+                args=(screenshot,),
+                daemon=True
+            )
+            thread.start()
+            
+        except Exception as e:
+            logger.error(f"Screenshot error: {e}", exc_info=True)
+            self._queue_error(f"截图失败：\n{str(e)}", "截图错误")
+            self.state.is_busy = False
+            
+    def _ocr_worker(self, screenshot):
+        logger.info("Starting OCR in background thread...")
         
-    def _check_dependencies(self) -> None:
+        try:
+            if not self.state.tesseract_available:
+                logger.warning("Tesseract not available, checking...")
+                self._check_tesseract_worker()
+                
+                if not self.state.tesseract_available:
+                    self._queue_error(
+                        "Tesseract OCR 引擎未找到！\n\n"
+                        "请确保已安装 Tesseract OCR 并添加中文语言包。\n"
+                        "下载地址：https://github.com/UB-Mannheim/tesseract/wiki",
+                        "OCR 引擎缺失"
+                    )
+                    self.state.is_busy = False
+                    return
+                    
+            try:
+                engine = TesseractEngine(preprocess=True)
+                result = engine.recognize_with_details(screenshot)
+                text = result.get("text", "")
+                
+                if not text or not text.strip():
+                    logger.warning("No text recognized")
+                    self._queue_warning(
+                        "未能识别到任何文字。\n\n"
+                        "请确保截图区域包含清晰的文字。",
+                        "识别结果"
+                    )
+                    self.state.is_busy = False
+                    return
+                    
+                logger.info(f"OCR completed, text length: {len(text)}")
+                self._queue_result(text)
+                
+            except TesseractNotFoundError as e:
+                logger.error(f"Tesseract not found: {e}")
+                self._queue_error(str(e), "OCR 引擎缺失")
+                
+            except RecognitionError as e:
+                logger.error(f"Recognition error: {e}")
+                self._queue_error(str(e), "识别失败")
+                
+            except OCREngineError as e:
+                logger.error(f"OCR engine error: {e}")
+                self._queue_error(get_error_message(e), "OCR 错误")
+                
+            except Exception as e:
+                logger.error(f"Unexpected OCR error: {e}", exc_info=True)
+                self._queue_error(f"识别失败：\n{str(e)}", "错误")
+                
+        finally:
+            try:
+                screenshot.close()
+            except Exception:
+                pass
+            self.state.is_busy = False
+            
+    def _do_show_result(self, text: str):
+        logger.info("Showing result window in main thread...")
+        
+        try:
+            if self.result_manager is None:
+                self.result_manager = ResultWindowManager(self.root)
+                
+            self.result_manager.show_result(text)
+            
+        except Exception as e:
+            logger.error(f"Error showing result: {e}", exc_info=True)
+            messagebox.showerror("错误", f"显示结果失败：\n{str(e)}")
+            
+    def _do_check_tesseract(self):
+        logger.info("Checking Tesseract in main thread...")
+        
+        thread = threading.Thread(
+            target=self._check_tesseract_worker,
+            daemon=True
+        )
+        thread.start()
+        
+    def _check_tesseract_worker(self):
+        try:
+            import pytesseract
+            
+            tesseract_cmd = Config.get_tesseract_cmd()
+            logger.info(f"Checking Tesseract at: {tesseract_cmd}")
+            pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+            
+            try:
+                version = pytesseract.get_tesseract_version()
+                logger.info(f"Tesseract version: {version}")
+                self.state.tesseract_available = True
+            except Exception as e:
+                logger.error(f"Could not get Tesseract version: {e}")
+                self.state.tesseract_available = False
+                
+            try:
+                langs = pytesseract.get_languages()
+                logger.info(f"Available languages: {langs}")
+                self.state.set_tesseract_languages(langs)
+                
+                has_chinese = 'chi_sim' in langs or 'chi_tra' in langs
+                if not has_chinese:
+                    logger.warning("Chinese language pack not found")
+                    self._queue_warning(
+                        "检测到未安装中文语言包！\n\n"
+                        "Tesseract 需要中文语言包才能识别中文。\n\n"
+                        "解决方法：\n"
+                        "1. 重新安装 Tesseract，勾选中文语言包\n"
+                        "2. 或下载 chi_sim.traineddata 放到 tessdata 目录",
+                        "语言包警告"
+                    )
+                    
+            except Exception as e:
+                logger.warning(f"Could not get languages: {e}")
+                
+        except Exception as e:
+            logger.error(f"Tesseract check failed: {e}")
+            self.state.tesseract_available = False
+            
+    def _check_dependencies(self) -> bool:
         missing = []
         
         try:
@@ -217,64 +414,12 @@ class ScreenshotOCRApp:
                 "请运行以下命令安装：\n"
                 f"pip install {' '.join(missing)}"
             )
-            self._show_error_safe(error_msg, "依赖缺失")
-            sys.exit(1)
-            
-    def _check_tesseract_available(self) -> bool:
-        try:
-            import pytesseract
-            from config import Config
-            
-            tesseract_cmd = Config.get_tesseract_cmd()
-            logger.info(f"Checking Tesseract at: {tesseract_cmd}")
-            pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
-            
-            try:
-                version = pytesseract.get_tesseract_version()
-                logger.info(f"Tesseract version: {version}")
-            except Exception as e:
-                logger.warning(f"Could not get Tesseract version: {e}")
-                
-            try:
-                langs = pytesseract.get_languages()
-                logger.info(f"Available languages: {langs}")
-                
-                has_chinese = 'chi_sim' in langs or 'chi_tra' in langs
-                has_english = 'eng' in langs
-                
-                if not has_english:
-                    logger.warning("English language pack not found")
-                    
-                if not has_chinese:
-                    logger.warning("Chinese language pack not found")
-                    self._show_warning_safe(
-                        "检测到未安装中文语言包！\n\n"
-                        "Tesseract 需要中文语言包才能识别中文。\n\n"
-                        "解决方法：\n"
-                        "1. 重新安装 Tesseract，勾选中文语言包\n"
-                        "2. 或下载 chi_sim.traineddata 放到 tessdata 目录\n\n"
-                        "下载地址：https://github.com/tesseract-ocr/tessdata",
-                        "语言包警告"
-                    )
-                    
-            except Exception as e:
-                logger.warning(f"Could not get languages: {e}")
-                
-            return True
-            
-        except Exception as e:
-            logger.error(f"Tesseract check failed: {e}")
-            self._show_error_safe(
-                "Tesseract OCR 引擎未找到！\n\n"
-                "请确保已安装 Tesseract OCR。\n\n"
-                "下载地址：https://github.com/UB-Mannheim/tesseract/wiki\n\n"
-                "安装时请勾选中文语言包，或手动下载 chi_sim.traineddata\n"
-                "放到 Tesseract 的 tessdata 目录下。",
-                "OCR 引擎缺失"
-            )
+            messagebox.showerror("依赖缺失", error_msg)
             return False
             
-    def _setup_hotkey(self) -> None:
+        return True
+        
+    def _setup_hotkey(self):
         try:
             self.hotkey_manager = HotkeyManager()
             self.hotkey_manager.register(Config.HOTKEY, self._on_hotkey_trigger)
@@ -282,7 +427,7 @@ class ScreenshotOCRApp:
             logger.info(f"Hotkey registered: {Config.HOTKEY}")
         except Exception as e:
             logger.error(f"Failed to setup hotkey: {e}")
-            self._show_warning_safe(
+            self._queue_warning(
                 f"快捷键注册失败：{str(e)}\n\n"
                 f"快捷键 {Config.HOTKEY} 可能被其他程序占用。\n"
                 f"请尝试修改配置文件 config.py 中的 HOTKEY 设置，\n"
@@ -290,20 +435,20 @@ class ScreenshotOCRApp:
                 "快捷键注册失败"
             )
             
-    def _setup_tray(self) -> None:
+    def _setup_tray(self):
         try:
-            self.tray_icon = create_tray_icon(
+            self.tray_manager = TrayIconManager(
                 on_screenshot=self._on_tray_screenshot,
-                on_exit=self.stop,
-                on_show_about=self._show_about
+                on_exit=self._on_tray_exit,
+                on_about=self._on_tray_about
             )
             
-            if self.tray_icon.is_available:
-                self.tray_icon.start()
+            if self.tray_manager.is_available:
+                self.tray_manager.start()
                 logger.info("Tray icon started")
             else:
                 logger.warning("Tray icon not available (pystray not installed)")
-                self._show_info_safe(
+                self._queue_info(
                     "提示：未安装 pystray，系统托盘功能将不可用。\n\n"
                     "如需系统托盘功能，请运行：\n"
                     "pip install pystray",
@@ -313,16 +458,21 @@ class ScreenshotOCRApp:
         except Exception as e:
             logger.error(f"Failed to setup tray icon: {e}")
             
-    def _on_hotkey_trigger(self) -> None:
-        logger.info("Hotkey triggered")
-        self._execute_screenshot_ocr()
+    def _on_hotkey_trigger(self):
+        logger.info("Hotkey triggered from background thread")
+        self._queue_screenshot()
         
-    def _on_tray_screenshot(self) -> None:
-        logger.info("Tray menu screenshot triggered")
-        self._execute_screenshot_ocr()
+    def _on_tray_screenshot(self):
+        logger.info("Tray screenshot requested")
+        self._queue_screenshot()
         
-    def _show_about(self) -> None:
-        self._show_info_safe(
+    def _on_tray_exit(self):
+        logger.info("Tray exit requested")
+        self._queue_exit()
+        
+    def _on_tray_about(self):
+        logger.info("Tray about requested")
+        self._queue_info(
             f"{Config.APP_NAME}\n"
             f"版本: {Config.VERSION}\n\n"
             f"一个轻量级的桌面截图OCR工具\n\n"
@@ -333,106 +483,64 @@ class ScreenshotOCRApp:
             "关于"
         )
         
-    def _execute_screenshot_ocr(self) -> None:
-        with self._lock:
-            if self._is_busy:
-                logger.warning("Operation already in progress")
-                if self.tray_icon and self.tray_icon.is_running:
-                    try:
-                        self.tray_icon.show_notification(
-                            "正在处理中",
-                            "请等待当前操作完成"
-                        )
-                    except Exception:
-                        pass
-                return
-                
-            self._is_busy = True
-            
-        thread = threading.Thread(target=self._screenshot_ocr_task, daemon=True)
-        thread.start()
+    def _do_exit(self):
+        logger.info("Exiting application...")
+        self.state.is_running = False
         
-    def _screenshot_ocr_task(self) -> None:
-        screenshot = None
+        if self.hotkey_manager:
+            try:
+                self.hotkey_manager.stop()
+            except Exception as e:
+                logger.error(f"Error stopping hotkey manager: {e}")
+                
+        if self.tray_manager:
+            try:
+                self.tray_manager.stop()
+            except Exception as e:
+                logger.error(f"Error stopping tray manager: {e}")
+                
+        if self.root:
+            try:
+                self.root.quit()
+                self.root.destroy()
+            except Exception as e:
+                logger.error(f"Error destroying root window: {e}")
+                
+        logger.info("Application stopped")
+        sys.exit(0)
+        
+    def start(self) -> None:
+        logger.info(f"Starting {Config.APP_NAME} v{Config.VERSION}")
+        
+        if not self._check_dependencies():
+            sys.exit(1)
+            
+        self._init_tk_root()
+        
+        self._queue_check_tesseract()
+        
+        self._setup_hotkey()
+        
+        self._setup_tray()
+        
+        self.state.is_running = True
+        
+        self._queue_info(
+            f"{Config.APP_NAME} 已启动！\n\n"
+            f"快捷键: {Config.HOTKEY}\n"
+            f"图标已添加到系统托盘",
+            "启动成功"
+        )
+        
+        self.root.after(self._check_interval, self._process_ui_queue)
+        
+        logger.info("Entering main loop...")
         
         try:
-            logger.info("Starting screenshot OCR task...")
-            
-            logger.info("Capturing screenshot...")
-            screenshot = take_screenshot()
-            
-            if screenshot is None:
-                logger.info("Screenshot cancelled by user")
-                return
-                
-            logger.info(f"Screenshot captured: {screenshot.size}")
-            
-            try:
-                logger.info("Starting OCR recognition...")
-                
-                text = recognize_image(screenshot, with_details=True)
-                
-                if text is None or not text.strip():
-                    logger.warning("No text recognized")
-                    self._show_warning_safe(
-                        "未能识别到任何文字。\n\n"
-                        "可能的原因：\n"
-                        "1. 截图区域不包含文字\n"
-                        "2. 文字太小或模糊\n"
-                        "3. 背景过于复杂\n\n"
-                        "建议：确保截图区域包含清晰的文字。",
-                        "识别结果"
-                    )
-                    return
-                    
-                logger.info(f"OCR completed, text length: {len(text)}")
-                
-                self._show_result_window(text)
-                
-            except TesseractNotFoundError as e:
-                logger.error(f"Tesseract not found: {e}")
-                self._show_error_safe(
-                    "Tesseract OCR 引擎未找到！\n\n"
-                    "请确保已安装 Tesseract OCR 并添加中文语言包。\n\n"
-                    "下载地址：https://github.com/UB-Mannheim/tesseract/wiki\n\n"
-                    "安装时请勾选中文语言包，或手动下载 chi_sim.traineddata\n"
-                    "放到 Tesseract 的 tessdata 目录下。",
-                    "OCR 引擎缺失"
-                )
-                
-            except RecognitionError as e:
-                logger.error(f"Recognition error: {e}")
-                self._show_error_safe(
-                    f"文字识别失败：\n{str(e)}\n\n"
-                    f"请确保截图清晰，文字对比度高。",
-                    "识别失败"
-                )
-                
-            except OCREngineError as e:
-                logger.error(f"OCR error: {e}")
-                self._show_error_safe(get_error_message(e), "OCR 错误")
-                
-        except ScreenshotError as e:
-            logger.error(f"Screenshot error: {e}")
-            self._show_error_safe(get_error_message(e), "截图失败")
-            
-        except Exception as e:
-            logger.error(f"Unexpected error: {e}", exc_info=True)
-            self._show_error_safe(
-                f"发生未知错误：\n{str(e)}\n\n"
-                f"请查看日志获取更多信息。",
-                "错误"
-            )
-            
-        finally:
-            try:
-                if screenshot:
-                    screenshot.close()
-            except Exception:
-                pass
-                
-            with self._lock:
-                self._is_busy = False
+            self.root.mainloop()
+        except KeyboardInterrupt:
+            logger.info("Received KeyboardInterrupt")
+            self._do_exit()
 
 def main():
     app = ScreenshotOCRApp()
@@ -447,7 +555,7 @@ def main():
             messagebox.showerror(
                 "致命错误",
                 f"程序发生严重错误：\n{str(e)}\n\n"
-                f"请检查日志文件获取更多信息。"
+                f"请检查日志获取更多信息。"
             )
             root.destroy()
         except Exception:
